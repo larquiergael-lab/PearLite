@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      The app is a classic (non edge-to-edge) layout: the Activity is wrapped in
+      a ScrollView / uses the system bar insets provided by the framework. On
+      Android 15 (API 35) apps targeting 35 are forced edge-to-edge, so opt out
+      to keep the simple, predictable classic behaviour on small phones.
+    -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg_page</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorPrimary">@color/accent</item>
+        <item name="android:colorPrimaryDark">@color/bg_status</item>
+        <item name="android:statusBarColor">@color/bg_status</item>
+        <item name="android:navigationBarColor">@color/bg_status</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowOptOutEdgeToEdgeEnforcement">true</item>
+    </style>
+</resources>

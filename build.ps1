@@ -23,7 +23,40 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'Rust is not installed. Get it from https://rustup.rs'
 }
 
-$hostTriple = ((rustc -vV) -match '^host: ' -replace '^host: ', '').Trim()
+function Get-RustHost {
+    ((rustc -vV) -match '^host: ' -replace '^host: ', '').Trim()
+}
+
+# The rustup default toolchain is normally MSVC, which needs Visual Studio's link.exe.
+# Without it, fall back to an installed GNU toolchain so a plain `.\build.ps1` still works
+# on machines that only have rustup. MSVC remains the fast path when it is usable.
+function Test-MsvcLinker {
+    if (Get-Command link.exe -ErrorAction SilentlyContinue) { return $true }
+    $pf86 = ${env:ProgramFiles(x86)}
+    if (-not $pf86) { return $false }
+    $vswhere = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $vswhere)) { return $false }
+    $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    return [bool]$found
+}
+
+if (-not $env:RUSTUP_TOOLCHAIN) {
+    $configuredHost = Get-RustHost
+    if ($configuredHost -like '*-windows-msvc' -and -not (Test-MsvcLinker)) {
+        $gnu = if (Get-Command rustup -ErrorAction SilentlyContinue) {
+            @((& rustup toolchain list 2>$null) | Where-Object { $_ -match 'x86_64-pc-windows-gnu' })
+        } else { @() }
+        $stable = @($gnu | Where-Object { $_ -like 'stable-*' })
+        $pick = if ($stable.Count) { $stable[0] } else { $gnu[0] }
+        if (-not $pick) {
+            throw "No MSVC linker (link.exe) was found and no x86_64-pc-windows-gnu toolchain is installed.`nInstall Visual Studio Build Tools, or run: rustup toolchain install stable-x86_64-pc-windows-gnu"
+        }
+        $env:RUSTUP_TOOLCHAIN = ($pick -split '\s+')[0]
+        Write-Host "Visual Studio linker not found: using the $env:RUSTUP_TOOLCHAIN toolchain" -ForegroundColor Yellow
+    }
+}
+
+$hostTriple = Get-RustHost
 if ($hostTriple -like '*-windows-gnu') {
     # rustup's MinGW toolchain has two gaps for the `windows` crates:
     #  - its dlltool needs an assembler it doesn't ship  -> use LLVM's dlltool (llvm-ar in disguise)

@@ -1,2 +1,16 @@
 /target
 /dist
+
+# Android build intermediates (the signed APK lands in /dist)
+/android/build/
+
+# Disposable app-data dirs used by automated tests
+/.testdata/
+/.qa-data/
+
+# Local scratch: debug screenshots and old test harnesses
+/*.png
+/temp/
+
+# Android signing key stays local (never commit keystores)
+/android/keystore/

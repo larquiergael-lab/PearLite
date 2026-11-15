@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 
 pub const HOME_URL: &str = "https://music.youtube.com/";
+/// LAN phone remote defaults (see `remote.rs` and `docs/phone-remote.md`).
+pub const DEFAULT_REMOTE_PORT: u16 = 8765;
 
 /// Persistent settings, stored as JSON in `%APPDATA%\PearLite\config.json`.
 /// Unknown/missing keys fall back to defaults so the file can be hand-edited safely.
@@ -29,6 +33,14 @@ pub struct Config {
     pub window: WindowState,
     /// Where the mini player was last left (physical pixels); `None` = next to the tray icon.
     pub mini_position: Option<(i32, i32)>,
+    /// Run the LAN phone remote server (HTTP + UDP discovery) at launch.
+    pub remote_enabled: bool,
+    /// HTTP port for the phone remote; applies on restart.
+    pub remote_port: u16,
+    /// 6-digit PIN the phone asks for when pairing. Generated on first run.
+    pub remote_pin: String,
+    /// 64 lowercase hex chars handed out by `/api/pair`. Generated on first run.
+    pub remote_token: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -63,6 +75,11 @@ impl Default for Config {
             devtools: false,
             window: WindowState::default(),
             mini_position: None,
+            remote_enabled: true,
+            remote_port: DEFAULT_REMOTE_PORT,
+            // Generated and persisted by `ensure_remote_credentials` on first run.
+            remote_pin: String::new(),
+            remote_token: String::new(),
         }
     }
 }
@@ -117,5 +134,113 @@ impl Config {
             Some(u) if self.resume_last_url && crate::win::is_ytm_url(u) && !u.contains("/watch") => u.clone(),
             _ => HOME_URL.into(),
         }
+    }
+
+    /// Fills in the phone-remote PIN/token on first run and repairs missing or invalid ones
+    /// (a hand-edited config, an older app version). Returns true when the config changed and
+    /// should be saved once.
+    pub fn ensure_remote_credentials(&mut self) -> bool {
+        let mut changed = false;
+        if self.remote_port == 0 {
+            self.remote_port = DEFAULT_REMOTE_PORT;
+            changed = true;
+        }
+        if !valid_pin(&self.remote_pin) {
+            self.remote_pin = random_pin();
+            changed = true;
+        }
+        if !valid_token(&self.remote_token) {
+            self.remote_token = random_hex(32);
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// The pairing PIN is exactly six ASCII digits.
+pub fn valid_pin(pin: &str) -> bool {
+    pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Tokens are exactly 64 lowercase hex characters (32 random bytes).
+pub fn valid_token(token: &str) -> bool {
+    token.len() == 64 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn random_pin() -> String {
+    // 4 random bytes form a u32; reducing mod 10^6 is uniform enough for a 20-bit PIN.
+    let value = u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1_000_000;
+    format!("{value:06}")
+}
+
+/// `bytes` cryptographically-seeded random bytes as lowercase hex. The seed material comes
+/// from the OS randomness std uses to key hash maps (`RandomState`), so no extra crate and no
+/// Win32 crypto API is needed.
+fn random_hex(bytes: usize) -> String {
+    let mut out = String::with_capacity(bytes * 2);
+    let mut counter: u64 = 0;
+    while out.len() < bytes * 2 {
+        counter = counter.wrapping_add(1);
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(counter);
+        hasher.write_u64(std::process::id().into());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.write_u128(nanos);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out.truncate(bytes * 2);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_and_token_shapes() {
+        assert!(valid_pin("123456"));
+        assert!(valid_pin("000000"));
+        assert!(!valid_pin("12345"));
+        assert!(!valid_pin("1234567"));
+        assert!(!valid_pin("12345a"));
+        assert!(!valid_pin(""));
+        assert!(valid_token(&"a".repeat(64)));
+        assert!(valid_token(&"0123456789abcdef".repeat(4)));
+        assert!(!valid_token(&"a".repeat(63)));
+        assert!(!valid_token(&"A".repeat(64)));
+        assert!(!valid_token(&"g".repeat(64)));
+    }
+
+    #[test]
+    fn first_run_credentials_are_generated_once() {
+        let mut cfg = Config::default();
+        assert!(cfg.ensure_remote_credentials());
+        assert!(valid_pin(&cfg.remote_pin));
+        assert!(valid_token(&cfg.remote_token));
+        let (pin, token) = (cfg.remote_pin.clone(), cfg.remote_token.clone());
+        // Second pass is a no-op: the token survives restarts.
+        assert!(!cfg.ensure_remote_credentials());
+        assert_eq!((cfg.remote_pin, cfg.remote_token), (pin, token));
+    }
+
+    #[test]
+    fn invalid_credentials_are_repaired() {
+        let mut cfg = Config::default();
+        cfg.remote_port = 0;
+        cfg.remote_pin = "12".into();
+        cfg.remote_token = "not-a-token".into();
+        assert!(cfg.ensure_remote_credentials());
+        assert_eq!(cfg.remote_port, DEFAULT_REMOTE_PORT);
+        assert!(valid_pin(&cfg.remote_pin));
+        assert!(valid_token(&cfg.remote_token));
+    }
+
+    #[test]
+    fn random_values_do_not_repeat() {
+        assert_ne!(random_pin(), random_pin());
+        assert_ne!(random_hex(32), random_hex(32));
     }
 }

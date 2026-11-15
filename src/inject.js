@@ -82,10 +82,11 @@
     const md = navigator.mediaSession && navigator.mediaSession.metadata;
     if (!md || !md.title) return;
     const art = md.artwork && md.artwork.length ? md.artwork[md.artwork.length - 1].src : '';
-    const key = [md.title, md.artist, md.album, art].join('\u0000');
+    const videoId = new URLSearchParams(location.search).get('v') || '';
+    const key = [md.title, md.artist, md.album, art, videoId].join('\u0000');
     if (key === lastMetaKey) return;
     lastMetaKey = key;
-    post({ t: 'meta', title: md.title || '', artist: md.artist || '', album: md.album || '', art });
+    post({ t: 'meta', title: md.title || '', artist: md.artist || '', album: md.album || '', art, video_id: videoId });
   }
 
   let lastStateAt = 0;
@@ -105,6 +106,9 @@
       playing,
       pos: v.currentTime || 0,
       dur: Number.isFinite(v.duration) ? v.duration : 0,
+      // The phone remote mirrors the YouTube Music player volume, not the Windows mixer.
+      vol: Math.round((Number.isFinite(v.volume) ? v.volume : 1) * 100),
+      muted: !!v.muted,
     });
   }
 
@@ -123,7 +127,9 @@
     sendState(ev.type !== 'timeupdate');
   };
   // Media events don't bubble, but capture-phase listeners on document still see them.
-  for (const type of ['play', 'playing', 'pause', 'ended', 'seeked', 'durationchange', 'timeupdate']) {
+  // `volumechange` fires for both the mute button and volume changes made by the phone,
+  // so the remote sees the new value immediately instead of on the next 5 s tick.
+  for (const type of ['play', 'playing', 'pause', 'ended', 'seeked', 'durationchange', 'timeupdate', 'volumechange']) {
     document.addEventListener(type, onMedia, true);
   }
 
@@ -158,6 +164,32 @@
           return call('previoustrack') || click('.previous-button');
         case 'seek':
           return call('seekto', { seekTime: arg }) || (v && (v.currentTime = arg));
+        // The phone remote sets the YouTube Music player volume (0..100) and unmutes, the
+        // same way a click on YTM's own volume slider would.
+        case 'volume': {
+          const n = Math.max(0, Math.min(100, Number(arg) || 0));
+          const player = document.getElementById('movie_player');
+          let ok = false;
+          if (player && typeof player.setVolume === 'function') {
+            try { player.setVolume(n); ok = true; } catch (_) {}
+          }
+          if (v) {
+            v.volume = n / 100;
+            v.muted = false;
+            ok = true;
+          }
+          sendState(true);
+          return ok;
+        }
+        // arg === 1 mutes, arg === 0 unmutes, anything else toggles (the desktop sends -1
+        // when the phone omitted the argument).
+        case 'mute': {
+          if (!v) return false;
+          const n = Number(arg);
+          v.muted = n === 1 ? true : n === 0 ? false : !v.muted;
+          sendState(true);
+          return true;
+        }
       }
     },
   };

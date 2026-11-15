@@ -26,6 +26,7 @@ mod discord;
 mod loader;
 mod media;
 mod mini;
+mod remote;
 mod win;
 
 use config::Config;
@@ -36,6 +37,7 @@ use serde::Deserialize;
 use souvlaki::{MediaControlEvent, SeekDirection};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
@@ -59,6 +61,8 @@ static TRAY_PAUSED: &[u8] = include_bytes!("../assets/tray-paused32.rgba");
 enum UserEvent {
     Page(String),
     Remote(RemoteCmd),
+    /// A command from the phone, posted by the remote server's HTTP threads.
+    PhoneCmd(remote::Command),
     Media(MediaControlEvent),
     Tray(TrayIconEvent),
     Menu(MenuEvent),
@@ -74,8 +78,24 @@ enum UserEvent {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
 enum PageMsg {
-    Meta { title: String, artist: String, album: String, art: String },
-    State { playing: bool, pos: f64, dur: f64 },
+    Meta {
+        title: String,
+        artist: String,
+        album: String,
+        art: String,
+        #[serde(default)]
+        video_id: String,
+    },
+    State {
+        playing: bool,
+        pos: f64,
+        dur: f64,
+        /// Player volume 0..100 and mute state; absent in pages loaded before the update.
+        #[serde(default)]
+        vol: Option<f64>,
+        #[serde(default)]
+        muted: Option<bool>,
+    },
 }
 
 fn main() {
@@ -110,7 +130,11 @@ fn main() {
 }
 
 fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    // First run (or a repaired config): persist the phone remote PIN/token once.
+    if cfg.ensure_remote_credentials() {
+        cfg.save();
+    }
 
     // Peek at posted WM_CLOSE before dispatch. The close button *sends* it; only taskkill and
     // similar tools *post* it. Honour that as "quit" for the main window, and never let it
@@ -145,6 +169,43 @@ fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std:
             let _ = remote_proxy.send_event(UserEvent::Remote(cmd));
         }),
     );
+
+    // Phone remote: HTTP/UDP threads run outside the UI thread and hand commands back as
+    // user events. A busy port must not stop the app from starting.
+    let phone = cfg.remote_enabled.then(|| {
+        let phone_proxy = proxy.clone();
+        Arc::new(remote::SharedState::new(
+            cfg.remote_pin.clone(),
+            cfg.remote_token.clone(),
+            cfg.remote_port,
+            remote::device_name(),
+            Box::new(move |cmd| {
+                log!("phone command: {cmd:?}");
+                let _ = phone_proxy.send_event(UserEvent::PhoneCmd(cmd));
+            }),
+        ))
+    });
+    let phone_server = match &phone {
+        Some(state) => match remote::Server::start(state.clone()) {
+            Ok(server) => {
+                log!(
+                    "phone remote: http://{}:{} (PIN {})",
+                    win::lan_ipv4().unwrap_or_else(|| "127.0.0.1".into()),
+                    cfg.remote_port,
+                    cfg.remote_pin
+                );
+                Some(server)
+            }
+            Err(e) => {
+                log!("phone remote: could not start on port {}: {e}", cfg.remote_port);
+                None
+            }
+        },
+        None => {
+            log!("phone remote: disabled");
+            None
+        }
+    };
 
     let mut web_context = WebContext::new(Some(config::data_dir()));
     let ipc_proxy = proxy.clone();
@@ -211,6 +272,8 @@ fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std:
         menu,
         smtc,
         discord,
+        phone,
+        _phone_server: phone_server,
         track: Track::default(),
         playing: false,
         position: 0.0,
@@ -331,6 +394,7 @@ struct TrayMenu {
     gpu: CheckMenuItem,
     autostart: CheckMenuItem,
     reload: MenuItem,
+    phone_remote: MenuItem,
     settings: MenuItem,
     quit: MenuItem,
 }
@@ -349,6 +413,7 @@ fn build_tray(cfg: &Config, proxy: &EventLoopProxy<UserEvent>) -> Result<(Option
         gpu: CheckMenuItem::new("GPU acceleration (applies on restart)", true, cfg.hardware_acceleration, None),
         autostart: CheckMenuItem::new("Start with Windows", true, win::autostart_enabled(), None),
         reload: MenuItem::new("Reload page", true, None),
+        phone_remote: MenuItem::new("Phone remote…", true, None),
         settings: MenuItem::new("Open settings folder", true, None),
         quit: MenuItem::new("Quit", true, None),
     };
@@ -370,6 +435,7 @@ fn build_tray(cfg: &Config, proxy: &EventLoopProxy<UserEvent>) -> Result<(Option
         &m.autostart,
         &sep(),
         &m.reload,
+        &m.phone_remote,
         &m.settings,
         &m.quit,
     ])?;
@@ -416,6 +482,10 @@ struct App {
     menu: TrayMenu,
     smtc: Option<Smtc>,
     discord: Option<Discord>,
+    /// Shared playback state for the phone remote; `None` when the remote is disabled.
+    phone: Option<Arc<remote::SharedState>>,
+    /// Keeps the phone remote's socket threads alive; dropping it shuts them down.
+    _phone_server: Option<remote::Server>,
     track: Track,
     playing: bool,
     /// Last reported position and when it was reported (to extrapolate while playing).
@@ -438,6 +508,7 @@ enum MenuAction {
     Gpu,
     Autostart,
     Reload,
+    PhoneRemote,
     Settings,
     Quit,
 }
@@ -456,6 +527,7 @@ impl App {
                 let _ = self.webview.set_background_color(color);
             }
             UserEvent::Media(ev) => return self.on_media(ev),
+            UserEvent::PhoneCmd(cmd) => self.on_phone_cmd(cmd),
             UserEvent::Remote(cmd) => {
                 log!("remote command: {cmd:?}");
                 match cmd {
@@ -625,15 +697,18 @@ impl App {
             return;
         };
         match msg {
-            PageMsg::Meta { title, artist, album, art } => {
+            PageMsg::Meta { title, artist, album, art, video_id } => {
                 let art = win::artwork_url(&art).unwrap_or_default();
-                let track = Track { title, artist, album, art };
+                let track = Track { title, artist, album, art, video_id };
                 if track == self.track {
                     return;
                 }
                 log!("track: {} - {} [{}]", track.title, track.artist, track.album);
                 self.track = track;
                 self.duration = 0.0;
+                if let Some(phone) = &self.phone {
+                    phone.set_track(self.track.clone());
+                }
                 if let Some(s) = &mut self.smtc {
                     s.set_track(&self.track, 0.0);
                 }
@@ -646,7 +721,7 @@ impl App {
                 self.update_discord();
                 self.update_mini();
             }
-            PageMsg::State { playing, pos, dur } => {
+            PageMsg::State { playing, pos, dur, vol, muted } => {
                 let seeked = (pos - self.current_position()).abs() > 3.0;
                 let playing_changed = playing != self.playing;
                 let duration_changed = (dur - self.duration).abs() > 1.0;
@@ -655,6 +730,12 @@ impl App {
                 self.position_at = Instant::now();
                 if duration_changed {
                     self.duration = dur;
+                }
+                if let Some(phone) = &self.phone {
+                    phone.set_playback(playing, pos, self.duration);
+                    if let (Some(volume), Some(muted)) = (vol, muted) {
+                        phone.set_volume(volume, muted);
+                    }
                 }
                 if let Some(s) = &mut self.smtc {
                     if duration_changed {
@@ -710,9 +791,71 @@ impl App {
         self.page_cmd("seek", (self.current_position() + delta).max(0.0));
     }
 
+    /// Executes a command that arrived from the phone's HTTP server. Runs on the UI thread.
+    fn on_phone_cmd(&mut self, cmd: remote::Command) {
+        log!("phone: executing {cmd:?}");
+        match cmd {
+            remote::Command::Play => self.page_cmd("play", 0.0),
+            remote::Command::Pause => self.page_cmd("pause", 0.0),
+            remote::Command::Toggle => self.page_cmd("toggle", 0.0),
+            remote::Command::Next => self.page_cmd("next", 0.0),
+            remote::Command::Prev => self.page_cmd("prev", 0.0),
+            remote::Command::Seek(seconds) => self.page_cmd("seek", seconds.max(0.0)),
+            remote::Command::Back(seconds) => self.seek_by(-seconds),
+            remote::Command::Forward(seconds) => self.seek_by(seconds),
+            remote::Command::Volume(volume) => self.page_cmd("volume", volume as f64),
+            // -1 tells the page "toggle"; 0/1 are absolute.
+            remote::Command::Mute(mute) => {
+                self.page_cmd("mute", mute.map(|on| if on { 1.0 } else { 0.0 }).unwrap_or(-1.0))
+            }
+            remote::Command::Show => self.show(),
+            remote::Command::PlayVideo(video_id) => {
+                let id = serde_json::to_string(&video_id).unwrap_or_else(|_| "\"\"".into());
+                let _ = self.webview.evaluate_script(&format!(
+                    "location.href='https://music.youtube.com/watch?v='+{id}"
+                ));
+                self.page_cmd("play", 0.0);
+            },
+        }
+    }
+
+    /// Tray entry: show the address and PIN the phone asks for.
+    fn show_phone_remote(&self) {
+        if !self.cfg.remote_enabled {
+            win::info_box(
+                "Phone remote",
+                "The phone remote is disabled.\n\nSet \"remote_enabled\": true in config.json and restart Pear Lite to turn it back on.",
+            );
+            return;
+        }
+        let port = self.cfg.remote_port;
+        let (url, hint) = match win::lan_ipv4() {
+            Some(ip) => (format!("http://{ip}:{port}"), ""),
+            None => (
+                format!("http://127.0.0.1:{port}"),
+                "\n\nNo LAN address was found. Connect this PC and the phone to the same Wi-Fi network; 127.0.0.1 only works on this PC.",
+            ),
+        };
+        let mut text = format!(
+            "Open the Pear Lite Remote app on your phone and connect to:\n\n    {url}\n\nPIN: {}{hint}",
+            self.cfg.remote_pin
+        );
+        if self.phone.is_none() {
+            text.push_str(&format!(
+                "\n\nThe phone remote server could not start on port {port}. Another app may be using that port; change \"remote_port\" in config.json and restart Pear Lite."
+            ));
+        }
+        if self.phone.is_some() {
+            text.push_str(
+                "\n\nIf the phone cannot connect, allow Pear Lite through Windows Firewall and make sure both devices are on the same network.",
+            );
+        }
+        win::info_box("Phone remote", &text);
+    }
+
     fn menu_action(&self, id: &MenuId) -> Option<MenuAction> {
         let m = &self.menu;
-        let items: [(&MenuId, MenuAction); 13] = [
+        let items: [(&MenuId, MenuAction); 14] = [
             (m.show_hide.id(), MenuAction::ShowHide),
             (m.play_pause.id(), MenuAction::PlayPause),
             (m.next.id(), MenuAction::Next),
@@ -724,6 +867,7 @@ impl App {
             (m.gpu.id(), MenuAction::Gpu),
             (m.autostart.id(), MenuAction::Autostart),
             (m.reload.id(), MenuAction::Reload),
+            (m.phone_remote.id(), MenuAction::PhoneRemote),
             (m.settings.id(), MenuAction::Settings),
             (m.quit.id(), MenuAction::Quit),
         ];
@@ -767,6 +911,7 @@ impl App {
             MenuAction::Reload => {
                 let _ = self.webview.reload();
             }
+            MenuAction::PhoneRemote => self.show_phone_remote(),
             MenuAction::Settings => {
                 self.cfg.save();
                 win::open_folder(&config::config_dir());

@@ -14,8 +14,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, FindWindowW, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, MB_ICONERROR, MB_OK,
-    MessageBoxW, PostMessageW, RegisterWindowMessageW, SW_SHOWNORMAL, WS_CHILD,
+    AllowSetForegroundWindow, FindWindowW, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, MB_ICONERROR,
+    MB_ICONINFORMATION, MB_OK, MessageBoxW, PostMessageW, RegisterWindowMessageW, SW_SHOWNORMAL, WS_CHILD,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
 use wry::WebViewExtWindows;
@@ -178,6 +178,32 @@ pub fn error_box(text: &str) {
     unsafe {
         MessageBoxW(None, &HSTRING::from(text), w!("Pear Lite"), MB_OK | MB_ICONERROR);
     }
+}
+
+pub fn info_box(title: &str, text: &str) {
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(title), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+/// Best-effort LAN IPv4 address of this machine: the source address Windows would use to
+/// reach the internet. Uses the UDP "connect" trick — no packets are sent, the kernel just
+/// picks the outbound interface and address from the routing table. `None` when offline or
+/// when only loopback/link-local addresses exist.
+pub fn lan_ipv4() -> Option<String> {
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80"] {
+        let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) else { continue };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        let Ok(addr) = socket.local_addr() else { continue };
+        if let std::net::IpAddr::V4(ip) = addr.ip() {
+            if !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Lower-cased host of an http(s) URL. Like browsers (WHATWG), `\` ends the host as `/` does,

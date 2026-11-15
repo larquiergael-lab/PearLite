@@ -4,12 +4,14 @@
 use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
 use std::time::Duration;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Track {
     pub title: String,
     pub artist: String,
     pub album: String,
     pub art: String,
+    pub video_id: String,
 }
 
 pub struct Smtc(MediaControls);

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Pear Lite Remote</string>
+    <string name="app_tagline">Control music on your PC</string>
+    <string name="connect_hint">Make sure Pear Lite is running on the same Wi-Fi, then open its tray icon and choose Phone remote\u2026 to see the PIN.</string>
+</resources>
