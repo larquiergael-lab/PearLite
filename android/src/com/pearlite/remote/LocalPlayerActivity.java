@@ -78,6 +78,8 @@ public final class LocalPlayerActivity extends Activity {
     private double phoneSnapshotPosition;
     private boolean phoneSnapshotPlaying;
     private boolean pendingTransferToPc;
+    /** True once the built-in YouTube Music page has a song; other apps' sessions are then ignored. */
+    private boolean webHasSong;
     private boolean draggingVolume;
     private FrameLayout fullArtWrap;
     private ImageView fullArtPlaceholder;
@@ -272,7 +274,7 @@ public final class LocalPlayerActivity extends Activity {
 
     private static final String AD_BLOCK_SCRIPT = "(() => { if (window.__pearLiteMobileAdBlock) return; window.__pearLiteMobileAdBlock=true; const css='.ytp-ad-overlay-container,.ytp-ad-text-overlay,.ytmusic-ad-slot-renderer,ytmusic-display-ad-renderer,ytmusic-promoted-sparkles-web-renderer{display:none!important;visibility:hidden!important}'; const addStyle=()=>{if(!document.getElementById('pear-lite-mobile-adblock')){const s=document.createElement('style');s.id='pear-lite-mobile-adblock';s.textContent=css;(document.head||document.documentElement).appendChild(s)}}; const prune=o=>{if(!o||typeof o!=='object')return;for(const k of ['adPlacements','adSlots','playerAds','adBreakHeartbeatParams'])delete o[k];if(o.playerResponse)prune(o.playerResponse)}; try{const parse=JSON.parse;JSON.parse=new Proxy(parse,{apply(t,self,args){const r=Reflect.apply(t,self,args);try{prune(r)}catch(e){}return r}});const json=Response.prototype.json;Response.prototype.json=new Proxy(json,{apply(t,self,args){return Reflect.apply(t,self,args).then(r=>{try{prune(r)}catch(e){}return r})}})}catch(e){} let saved=null; const deep=(root,sel)=>{try{const found=root.querySelector(sel);if(found)return found;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const nested=deep(el.shadowRoot,sel);if(nested)return nested}}catch(e){}return null};const skip=()=>{const p=deep(document,'#movie_player');if(!p||!p.classList.contains('ad-showing')){if(saved){const v=deep(document,'video');if(v){v.muted=saved.muted;v.playbackRate=saved.rate}saved=null}addStyle();return}const b=deep(document,'.ytp-skip-ad-button')||deep(document,'.ytp-ad-skip-button')||deep(document,'.ytp-ad-skip-button-modern');if(b){b.click();return}const v=deep(document,'video');if(v){if(!saved)saved={muted:v.muted,rate:v.playbackRate};v.muted=true;v.playbackRate=16}}; new MutationObserver(skip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});setInterval(skip,500);addStyle(); })()";
 
-    private static final String MEDIA_REPORT_SCRIPT = "(() => { if (window.__pearLitePhoneReport) return; window.__pearLitePhoneReport = true; const deep=(root,sel)=>{try{const direct=root.querySelector(sel);if(direct)return direct;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const found=deep(el.shadowRoot,sel);if(found)return found}}catch(e){}return null}; const send=()=>{if(!window.PearLitePhone)return;const m=navigator.mediaSession&&navigator.mediaSession.metadata;const v=deep(document,'video');let title=m&&m.title||deep(document,'ytmusic-player-bar .title')?.textContent?.trim()||deep(document,'ytmusic-player-bar #title')?.textContent?.trim()||'';if(!title){title=(document.title||'').replace(/\\s*[-|]\\s*YouTube Music.*$/i,'').trim()}const artist=m&&m.artist||deep(document,'ytmusic-player-bar .byline')?.textContent?.trim()||deep(document,'ytmusic-player-bar #byline')?.textContent?.trim()||'';const img=deep(document,'ytmusic-player-bar img');const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(img&&(img.currentSrc||img.src)||'');try{PearLitePhone.report(title,artist,v?v.currentTime||0:0,v&&Number.isFinite(v.duration)?v.duration:0,!!(v&&!v.paused&&!v.ended),art,new URLSearchParams(location.search).get('v')||'')}catch(e){}};document.addEventListener('play',send,true);document.addEventListener('pause',send,true);document.addEventListener('timeupdate',send,true);document.addEventListener('loadedmetadata',send,true);setInterval(send,1000);send();})()";
+    private static final String MEDIA_REPORT_SCRIPT = "(() => { if (window.__pearLitePhoneReport) return; window.__pearLitePhoneReport = true; const deep=(root,sel)=>{try{const direct=root.querySelector(sel);if(direct)return direct;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const found=deep(el.shadowRoot,sel);if(found)return found}}catch(e){}return null}; const send=()=>{if(!window.PearLitePhone)return;const m=navigator.mediaSession&&navigator.mediaSession.metadata;const v=deep(document,'video');let title=m&&m.title||deep(document,'ytmusic-player-bar .title')?.textContent?.trim()||deep(document,'ytmusic-player-bar #title')?.textContent?.trim()||'';if(!title){title=(document.title||'').replace(/\\s*[-|]\\s*YouTube Music.*$/i,'').trim()}const artist=m&&m.artist||deep(document,'ytmusic-player-bar .byline')?.textContent?.trim()||deep(document,'ytmusic-player-bar #byline')?.textContent?.trim()||'';const img=deep(document,'ytmusic-player-bar img');const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(img&&(img.currentSrc||img.src)||'');try{PearLitePhone.report(title,artist,v?v.currentTime||0:0,v&&Number.isFinite(v.duration)?v.duration:0,!!(v&&!v.paused&&!v.ended),art,(()=>{try{const p=deep(document,'#movie_player');const d=p&&p.getVideoData&&p.getVideoData();if(d&&d.video_id)return d.video_id}catch(e){}return new URLSearchParams(location.search).get('v')||''})())}catch(e){}};document.addEventListener('play',send,true);document.addEventListener('pause',send,true);document.addEventListener('timeupdate',send,true);document.addEventListener('loadedmetadata',send,true);setInterval(send,1000);send();})()";
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -333,7 +335,7 @@ public final class LocalPlayerActivity extends Activity {
             sendPcCommand(command, argument);
             return;
         }
-        if (PhoneMediaListenerService.dispatch(command, argument)) return;
+        if (!webHasSong && PhoneMediaListenerService.dispatch(command, argument)) return;
         runCommand(command, argument);
     }
 
@@ -424,6 +426,7 @@ public final class LocalPlayerActivity extends Activity {
         fullPlayerOverlay.setBackgroundColor(Ui.BG_PLAYER);
         fullPlayerOverlay.setVisibility(View.GONE);
         fullPlayerOverlay.setClickable(true);
+        fullPlayerOverlay.setElevation(dp(24));
         LinearLayout outer = Ui.column(this);
         fullPlayerOverlay.addView(outer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -843,8 +846,14 @@ public final class LocalPlayerActivity extends Activity {
             computerMode = true;
             if (pcClient == null) {
                 pendingTransferToPc = true;
-                pcStatusView.setText("Connect to your PC to move the music there");
-                pcAddressInput.requestFocus();
+                String host = Prefs.lastHost(this);
+                if (!host.isEmpty() && Prefs.token(this, host, Prefs.lastPort(this)) != null) {
+                    pcAddressInput.setText(host + ":" + Prefs.lastPort(this));
+                    connectPc();
+                } else {
+                    pcStatusView.setText("Connect to your PC to move the music there");
+                    pcAddressInput.requestFocus();
+                }
             } else transferToPc();
         } else {
             pendingTransferToPc = false;
@@ -861,8 +870,12 @@ public final class LocalPlayerActivity extends Activity {
         final String videoId = phoneSnapshotId;
         final double at = phoneSnapshotPosition;
         final boolean wasPlaying = phoneSnapshotPlaying;
-        if (wasPlaying && !PhoneMediaListenerService.dispatch("pause", 0)) runCommand("pause", 0);
-        pcStatusView.setText(videoId.isEmpty() ? "Controlling your PC" : "Moving the song to your PC…");
+        if (wasPlaying) {
+            if (webHasSong || !PhoneMediaListenerService.dispatch("pause", 0)) runCommand("pause", 0);
+        }
+        pcStatusView.setText(videoId.isEmpty()
+                ? "No song to move: play one here first. Controlling your PC."
+                : "Moving the song to your PC…");
         network.execute(() -> {
             RemoteClient.Result result = videoId.isEmpty()
                     ? (wasPlaying ? client.command("play") : client.ping())
@@ -1030,6 +1043,9 @@ public final class LocalPlayerActivity extends Activity {
     private void updateExternalMedia(String title, String artist, double pos, double dur,
                                      boolean isPlaying, Bitmap art, String packageName, String videoId) {
         if (computerMode) return;
+        // Another app (e.g. a stopped YouTube Music / ReVanced session) must not replace the song
+        // playing in Pear Lite's own page, unless that app is actually playing and ours isn't.
+        if (webHasSong && (!isPlaying || playing)) return;
         if (title == null || title.trim().isEmpty()) {
             if (!PhoneMediaListenerService.hasActiveSession()) return;
             title = packageName != null && packageName.contains("youtube")
@@ -1057,6 +1073,7 @@ public final class LocalPlayerActivity extends Activity {
 
     private void updateFromPage(String title, String artist, double pos, double dur, boolean isPlaying, String artUrl, String videoId) {
         if (computerMode) return;
+        if (videoId != null && !videoId.isEmpty() && title != null && !title.trim().isEmpty()) webHasSong = true;
         currentVideoId = videoId == null ? "" : videoId;
         pageAlbum = "";
         pageTitle = title == null || title.trim().isEmpty() ? "YouTube Music" : title.trim();
