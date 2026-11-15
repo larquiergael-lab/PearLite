@@ -29,6 +29,7 @@ import android.text.InputType;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.SeekBar;
+import android.widget.ScrollView;
 import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
@@ -67,6 +68,28 @@ public final class LocalPlayerActivity extends Activity {
     private boolean pcWasPlayingOnSwitch;
     private boolean pcCurrentlyPlaying;
     private boolean serviceStarted;
+    private String pageAlbum = "";
+    private String pcVideoId = "";
+    private double pcPosition;
+    private String pcDevice = "";
+    private int pcVolume;
+    private boolean pcMuted;
+    private String phoneSnapshotId = "";
+    private double phoneSnapshotPosition;
+    private boolean phoneSnapshotPlaying;
+    private boolean pendingTransferToPc;
+    private boolean draggingVolume;
+    private FrameLayout fullArtWrap;
+    private ImageView fullArtPlaceholder;
+    private ImageView fullToggleIcon;
+    private TextView fullAlbumView;
+    private ImageView sheetBack;
+    private ImageView showOnPcIcon;
+    private View chipDot;
+    private TextView transferButton;
+    private SeekBar volumeBar;
+    private TextView volumeLabel;
+    private ImageView muteButton;
     private LinearLayout computerPanel;
     private TextView phoneModeButton;
     private TextView computerModeButton;
@@ -79,6 +102,7 @@ public final class LocalPlayerActivity extends Activity {
     private final java.util.concurrent.ExecutorService network = java.util.concurrent.Executors.newSingleThreadExecutor();
     private final Runnable pcPoll = new Runnable() {
         @Override public void run() {
+            handler.removeCallbacks(this);
             if (pcClient == null || isFinishing()) return;
             final RemoteClient current = pcClient;
             network.execute(() -> {
@@ -87,26 +111,39 @@ public final class LocalPlayerActivity extends Activity {
                     if (current != pcClient || result == null) return;
                     if (result.ok()) {
                         RemoteClient.Playback state = RemoteClient.Playback.from(result.json);
-                        pcTrackView.setText(state.hasTrack ? state.title + "\n" + state.artist : "Nothing playing on PC");
                         pcCurrentlyPlaying = state.playing;
-                        if (computerMode && state.hasTrack) {
-                            pageTitle = state.title;
-                            pageArtist = state.artist;
+                        pcVideoId = state.videoId;
+                        pcPosition = state.position;
+                        if (!state.device.isEmpty()) pcDevice = state.device;
+                        if (computerMode) {
+                            if (state.hasTrack) {
+                                pageTitle = state.title;
+                                pageArtist = state.artist;
+                                pageAlbum = state.album;
+                            } else {
+                                pageTitle = "Nothing playing on the PC";
+                                pageArtist = "Pick a song in Pear Lite on your computer";
+                                pageAlbum = "";
+                            }
                             position = state.position;
                             duration = state.duration;
                             playing = state.playing;
-                            titleView.setText(state.title);
-                            pcTrackView.setText(state.title + "\n" + state.artist);
-                            artistView.setText(state.artist);
+                            pcVolume = state.muted ? 0 : state.volume;
+                            pcMuted = state.muted;
+                            titleView.setText(pageTitle);
+                            artistView.setText(pageArtist);
                             playPauseView.setImageResource(state.playing ? R.drawable.ic_pause : R.drawable.ic_play);
-                            updateFullPlayer();
                             if (state.art != null && state.art.startsWith("https://")) loadArtworkForCard(state.art);
+                            updateFullPlayer();
                         }
-                        pcStatusView.setText("PC connected · " + current.address());
+                        String name = pcDevice.isEmpty() ? current.address() : pcDevice;
+                        pcStatusView.setText("Connected · " + name
+                                + (state.version.isEmpty() ? "" : " · Pear Lite " + state.version));
                     } else {
                         pcTrackView.setText("PC not reachable");
                         pcStatusView.setText("Check the PC connection");
                     }
+                    handler.removeCallbacks(this);
                     handler.postDelayed(this, 1200);
                 });
             });
@@ -187,6 +224,7 @@ public final class LocalPlayerActivity extends Activity {
                 super.onPageFinished(view, url);
                 if (url != null && url.startsWith("https://music.youtube.com")) {
                     view.evaluateJavascript(BACKGROUND_SCRIPT, null);
+                    view.evaluateJavascript(RESUME_SCRIPT, null);
                     view.evaluateJavascript(MEDIA_REPORT_SCRIPT, null);
                     view.evaluateJavascript(AD_BLOCK_SCRIPT, null);
                 }
@@ -229,6 +267,9 @@ public final class LocalPlayerActivity extends Activity {
      *  and a pause the user did not ask for while the screen is off is undone. */
     private static final String BACKGROUND_SCRIPT = "(() => { if (window.__pearLiteBg) return; window.__pearLiteBg = true; const hd = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); window.__pearLiteReallyHidden = () => { try { return !!hd.get.call(document); } catch (e) { return false; } }; try { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); Object.defineProperty(document, 'webkitHidden', { configurable: true, get: () => false }); Object.defineProperty(document, 'webkitVisibilityState', { configurable: true, get: () => 'visible' }); } catch (e) {} const block = e => e.stopImmediatePropagation(); for (const t of ['visibilitychange', 'webkitvisibilitychange', 'freeze']) window.addEventListener(t, block, true); document.addEventListener('pause', ev => { const v = ev.target; if (!(v instanceof HTMLMediaElement) || v.ended) return; if (Date.now() - (window.__pearLiteUserPauseAt || 0) < 3000) return; if (!window.__pearLiteReallyHidden()) return; setTimeout(() => { if (v.paused && !v.ended) v.play().catch(() => {}); }, 250); }, true); })()";
 
+    /** Resume a song moved here from the PC: seek to where it was and play if it was playing. */
+    private static final String RESUME_SCRIPT = "(() => { let r = null; try { r = JSON.parse(sessionStorage.getItem('pearLiteResume') || 'null'); } catch (e) {} if (!r || !r.id || new URLSearchParams(location.search).get('v') !== r.id) return; sessionStorage.removeItem('pearLiteResume'); let tries = 0; const go = () => { const v = document.querySelector('video'); if (v && v.readyState >= 1) { if (r.t > 1 && (!isFinite(v.duration) || r.t < v.duration - 2)) v.currentTime = r.t; if (r.play) v.play().catch(() => {}); else v.pause(); return; } if (++tries < 80) setTimeout(go, 250); }; go(); })()";
+
     private static final String AD_BLOCK_SCRIPT = "(() => { if (window.__pearLiteMobileAdBlock) return; window.__pearLiteMobileAdBlock=true; const css='.ytp-ad-overlay-container,.ytp-ad-text-overlay,.ytmusic-ad-slot-renderer,ytmusic-display-ad-renderer,ytmusic-promoted-sparkles-web-renderer{display:none!important;visibility:hidden!important}'; const addStyle=()=>{if(!document.getElementById('pear-lite-mobile-adblock')){const s=document.createElement('style');s.id='pear-lite-mobile-adblock';s.textContent=css;(document.head||document.documentElement).appendChild(s)}}; const prune=o=>{if(!o||typeof o!=='object')return;for(const k of ['adPlacements','adSlots','playerAds','adBreakHeartbeatParams'])delete o[k];if(o.playerResponse)prune(o.playerResponse)}; try{const parse=JSON.parse;JSON.parse=new Proxy(parse,{apply(t,self,args){const r=Reflect.apply(t,self,args);try{prune(r)}catch(e){}return r}});const json=Response.prototype.json;Response.prototype.json=new Proxy(json,{apply(t,self,args){return Reflect.apply(t,self,args).then(r=>{try{prune(r)}catch(e){}return r})}})}catch(e){} let saved=null; const deep=(root,sel)=>{try{const found=root.querySelector(sel);if(found)return found;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const nested=deep(el.shadowRoot,sel);if(nested)return nested}}catch(e){}return null};const skip=()=>{const p=deep(document,'#movie_player');if(!p||!p.classList.contains('ad-showing')){if(saved){const v=deep(document,'video');if(v){v.muted=saved.muted;v.playbackRate=saved.rate}saved=null}addStyle();return}const b=deep(document,'.ytp-skip-ad-button')||deep(document,'.ytp-ad-skip-button')||deep(document,'.ytp-ad-skip-button-modern');if(b){b.click();return}const v=deep(document,'video');if(v){if(!saved)saved={muted:v.muted,rate:v.playbackRate};v.muted=true;v.playbackRate=16}}; new MutationObserver(skip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});setInterval(skip,500);addStyle(); })()";
 
     private static final String MEDIA_REPORT_SCRIPT = "(() => { if (window.__pearLitePhoneReport) return; window.__pearLitePhoneReport = true; const deep=(root,sel)=>{try{const direct=root.querySelector(sel);if(direct)return direct;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const found=deep(el.shadowRoot,sel);if(found)return found}}catch(e){}return null}; const send=()=>{if(!window.PearLitePhone)return;const m=navigator.mediaSession&&navigator.mediaSession.metadata;const v=deep(document,'video');let title=m&&m.title||deep(document,'ytmusic-player-bar .title')?.textContent?.trim()||deep(document,'ytmusic-player-bar #title')?.textContent?.trim()||'';if(!title){title=(document.title||'').replace(/\\s*[-|]\\s*YouTube Music.*$/i,'').trim()}const artist=m&&m.artist||deep(document,'ytmusic-player-bar .byline')?.textContent?.trim()||deep(document,'ytmusic-player-bar #byline')?.textContent?.trim()||'';const img=deep(document,'ytmusic-player-bar img');const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(img&&(img.currentSrc||img.src)||'');try{PearLitePhone.report(title,artist,v?v.currentTime||0:0,v&&Number.isFinite(v.duration)?v.duration:0,!!(v&&!v.paused&&!v.ended),art,new URLSearchParams(location.search).get('v')||'')}catch(e){}};document.addEventListener('play',send,true);document.addEventListener('pause',send,true);document.addEventListener('timeupdate',send,true);document.addEventListener('loadedmetadata',send,true);setInterval(send,1000);send();})()";
@@ -263,6 +304,10 @@ public final class LocalPlayerActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        if (fullPlayerOverlay != null && fullPlayerOverlay.getVisibility() == View.VISIBLE && !computerMode) {
+            hideFullPlayer();
+            return;
+        }
         if (webView != null && webView.canGoBack()) webView.goBack();
         else super.onBackPressed();
     }
@@ -278,7 +323,6 @@ public final class LocalPlayerActivity extends Activity {
             case "next": script = "document.querySelector('.next-button')?.click()"; break;
             case "prev": script = "document.querySelector('.previous-button')?.click()"; break;
             case "seek": script = "(()=>{const v=document.querySelector('video');if(v)v.currentTime=" + safeNumber(argument) + "})()"; break;
-            case "openVideo": script = "location.href='https://music.youtube.com/watch?v='+" + safeJsonString(currentVideoId); break;
             default: return;
         }
         current.evaluateJavascript(script, null);
@@ -365,133 +409,168 @@ public final class LocalPlayerActivity extends Activity {
         frame.addView(accessHint, hintParams);
         accessHint.setVisibility(PhoneMediaListenerService.hasAccess(this) ? View.GONE : View.VISIBLE);
 
-        LinearLayout modeRow = new LinearLayout(this);
-        modeRow.setGravity(Gravity.CENTER);
-        phoneModeButton = Ui.text(this, "PHONE", 12, Ui.TEXT, true);
-        phoneModeButton.setGravity(Gravity.CENTER);
-        phoneModeButton.setPadding(dp(18), dp(10), dp(18), dp(10));
-        computerModeButton = Ui.text(this, "COMPUTER", 12, Ui.TEXT_DIM, true);
-        computerModeButton.setGravity(Gravity.CENTER);
-        computerModeButton.setPadding(dp(18), dp(10), dp(18), dp(10));
-        modeRow.addView(phoneModeButton);
-        modeRow.addView(computerModeButton);
-        FrameLayout.LayoutParams modeParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        modeParams.bottomMargin = dp(230);
-        frame.addView(modeRow, modeParams);
-        phoneModeButton.setOnClickListener(v -> selectMode(false));
-        computerModeButton.setOnClickListener(v -> selectMode(true));
-
-        computerPanel = new LinearLayout(this);
-        computerPanel.setOrientation(LinearLayout.VERTICAL);
-        computerPanel.setPadding(dp(12), dp(10), dp(12), dp(10));
-        computerPanel.setBackground(Ui.ripple(Ui.BG_PLAYER, 14, this));
-        computerPanel.setElevation(dp(8));
-        TextView computerHeading = Ui.text(this, "COMPUTER PLAYER", 11, Ui.TEXT_DIM, true);
-        computerPanel.addView(computerHeading);
-        LinearLayout connectionRow = new LinearLayout(this);
-        connectionRow.setGravity(Gravity.CENTER_VERTICAL);
-        pcAddressInput = new EditText(this);
-        pcAddressInput.setSingleLine(true);
-        pcAddressInput.setTextColor(Ui.TEXT);
-        pcAddressInput.setHintTextColor(Ui.TEXT_FAINT);
-        pcAddressInput.setHint("PC address (e.g. 192.168.1.10:8765)");
-        pcAddressInput.setTextSize(13);
-        pcAddressInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        pcAddressInput.setBackground(Ui.stroke(Ui.BG_PAGE, Ui.STROKE, 8, 1, this));
-        pcAddressInput.setPadding(dp(8), dp(7), dp(8), dp(7));
-        String lastHost = Prefs.lastHost(this);
-        if (!lastHost.isEmpty()) pcAddressInput.setText(lastHost + ":" + Prefs.lastPort(this));
-        connectionRow.addView(pcAddressInput, new LinearLayout.LayoutParams(0, dp(42), 1f));
-        TextView connect = Ui.button(this, "Connect", true);
-        LinearLayout.LayoutParams connectParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
-        connectParams.leftMargin = dp(8);
-        connectionRow.addView(connect, connectParams);
-        connect.setOnClickListener(v -> connectPc());
-        computerPanel.addView(connectionRow, topMargin(7));
-        pcPinInput = new EditText(this);
-        pcPinInput.setSingleLine(true);
-        pcPinInput.setHint("6-digit PIN (first pairing)");
-        pcPinInput.setTextColor(Ui.TEXT);
-        pcPinInput.setHintTextColor(Ui.TEXT_FAINT);
-        pcPinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pcPinInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
-        pcPinInput.setBackground(Ui.stroke(Ui.BG_PAGE, Ui.STROKE, 8, 1, this));
-        pcPinInput.setPadding(dp(8), dp(7), dp(8), dp(7));
-        computerPanel.addView(pcPinInput, topMargin(6));
-        pcStatusView = Ui.text(this, "Not connected", 11, Ui.TEXT_DIM, false);
-        computerPanel.addView(pcStatusView, topMargin(5));
-        pcTrackView = Ui.text(this, "Connect to control your PC's music", 12, Ui.TEXT, true);
-        pcTrackView.setOnClickListener(v -> showFullPlayer());
-        pcTrackView.setMaxLines(2);
-        pcTrackView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        computerPanel.addView(pcTrackView, topMargin(3));
-        LinearLayout pcControls = new LinearLayout(this);
-        pcControls.setGravity(Gravity.CENTER);
-        addPcControl(pcControls, "Previous", "prev");
-        addPcControl(pcControls, "Play / Pause", "toggle");
-        addPcControl(pcControls, "Next", "next");
-        computerPanel.addView(pcControls, topMargin(3));
-        FrameLayout.LayoutParams computerParams = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        computerParams.setMargins(dp(12), 0, dp(12), dp(12));
-        frame.addView(computerPanel, computerParams);
         buildFullPlayer(frame);
         selectMode(false);
         return frame;
     }
 
+    // ------------------------------------------------------------------ player sheet
+    // One player for both sources, styled like the remote player screen: source chip,
+    // Phone/Computer switch (switching moves the song and its position), big artwork,
+    // seek bar, transport with ±10 s, volume, and a transfer button.
+
     private void buildFullPlayer(FrameLayout root) {
         fullPlayerOverlay = new FrameLayout(this);
-        fullPlayerOverlay.setBackgroundColor(0xFF101010);
+        fullPlayerOverlay.setBackgroundColor(Ui.BG_PLAYER);
         fullPlayerOverlay.setVisibility(View.GONE);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setGravity(Gravity.CENTER_HORIZONTAL);
-        content.setPadding(dp(24), dp(18), dp(24), dp(28));
-        fullPlayerOverlay.addView(content, new FrameLayout.LayoutParams(
+        fullPlayerOverlay.setClickable(true);
+        LinearLayout outer = Ui.column(this);
+        fullPlayerOverlay.addView(outer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        LinearLayout header = new LinearLayout(this);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView close = Ui.text(this, "⌄", 30, Ui.TEXT, true);
-        close.setGravity(Gravity.CENTER);
-        close.setContentDescription("Close full-screen player");
-        close.setOnClickListener(v -> fullPlayerOverlay.setVisibility(View.GONE));
-        header.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        fullSourceView = Ui.text(this, "Playing on this phone", 14, Ui.TEXT_DIM, true);
-        fullSourceView.setGravity(Gravity.CENTER);
-        header.addView(fullSourceView, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        content.addView(header);
-        View spacer = new View(this);
-        content.addView(spacer, new LinearLayout.LayoutParams(1, 0, 1f));
+        // Top bar: close, source chip, show-on-PC.
+        LinearLayout topBar = Ui.row(this);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(6), dp(6), dp(6), dp(2));
+        sheetBack = Ui.iconButton(this, R.drawable.ic_arrow_back, Ui.TEXT, 44, 22);
+        sheetBack.setContentDescription("Back to YouTube Music");
+        sheetBack.setOnClickListener(v -> hideFullPlayer());
+        topBar.addView(sheetBack);
+        LinearLayout chip = Ui.row(this);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setBackground(Ui.solid(Ui.BG_SURFACE, 16, this));
+        chip.setPadding(dp(10), dp(6), dp(12), dp(6));
+        chipDot = new View(this);
+        chip.addView(chipDot, new LinearLayout.LayoutParams(dp(8), dp(8)));
+        fullSourceView = Ui.text(this, "This phone", 12, Ui.TEXT_DIM, false);
+        fullSourceView.setSingleLine(true);
+        fullSourceView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        fullSourceView.setMaxWidth(dp(150));
+        LinearLayout.LayoutParams chipTextParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipTextParams.leftMargin = dp(8);
+        chip.addView(fullSourceView, chipTextParams);
+        LinearLayout.LayoutParams chipParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipParams.leftMargin = dp(4);
+        topBar.addView(chip, chipParams);
+        topBar.addView(Ui.flexibleSpace(this));
+        showOnPcIcon = Ui.iconButton(this, R.drawable.ic_show, Ui.TEXT_DIM, 44, 20);
+        showOnPcIcon.setContentDescription("Show on PC");
+        showOnPcIcon.setOnClickListener(v -> sendPcCommand("show", 0));
+        topBar.addView(showOnPcIcon);
+        outer.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        LinearLayout content = Ui.column(this);
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(dp(24), dp(4), dp(24), dp(28));
+        scroll.addView(content);
+        outer.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Where the music plays. Switching transfers the current song.
+        LinearLayout modeRow = Ui.row(this);
+        modeRow.setGravity(Gravity.CENTER);
+        modeRow.setBackground(Ui.solid(Ui.BG_SURFACE, 22, this));
+        modeRow.setPadding(dp(4), dp(4), dp(4), dp(4));
+        phoneModeButton = modeButton("This phone", R.drawable.ic_music_note);
+        computerModeButton = modeButton("Computer", R.drawable.ic_monitor);
+        modeRow.addView(phoneModeButton, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        modeRow.addView(computerModeButton, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        phoneModeButton.setOnClickListener(v -> selectMode(false));
+        computerModeButton.setOnClickListener(v -> selectMode(true));
+        content.addView(modeRow, topMargin(2));
+
+        // Connect card, only while Computer is chosen and no PC is paired yet.
+        computerPanel = Ui.column(this);
+        computerPanel.setPadding(dp(14), dp(12), dp(14), dp(12));
+        computerPanel.setBackground(Ui.solid(Ui.BG_SURFACE, 14, this));
+        computerPanel.addView(Ui.text(this, "Connect to Pear Lite on your PC", 14, Ui.TEXT, true));
+        TextView connectHint = Ui.text(this, "Right-click the Pear Lite tray icon → Phone remote… for the address and PIN.", 12, Ui.TEXT_DIM, false);
+        computerPanel.addView(connectHint, topMargin(4));
+        LinearLayout connectionRow = Ui.row(this);
+        connectionRow.setGravity(Gravity.CENTER_VERTICAL);
+        pcAddressInput = new EditText(this);
+        pcAddressInput.setSingleLine(true);
+        pcAddressInput.setTextColor(Ui.TEXT);
+        pcAddressInput.setHintTextColor(Ui.TEXT_FAINT);
+        pcAddressInput.setHint("192.168.1.10:8765");
+        pcAddressInput.setTextSize(14);
+        pcAddressInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        pcAddressInput.setBackground(Ui.stroke(Ui.BG_PAGE, Ui.STROKE, 10, 1, this));
+        pcAddressInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        String lastHost = Prefs.lastHost(this);
+        if (!lastHost.isEmpty()) pcAddressInput.setText(lastHost + ":" + Prefs.lastPort(this));
+        connectionRow.addView(pcAddressInput, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        TextView connect = Ui.button(this, "Connect", true);
+        LinearLayout.LayoutParams connectParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+        connectParams.leftMargin = dp(8);
+        connectionRow.addView(connect, connectParams);
+        connect.setOnClickListener(v -> connectPc());
+        computerPanel.addView(connectionRow, topMargin(10));
+        pcPinInput = new EditText(this);
+        pcPinInput.setSingleLine(true);
+        pcPinInput.setHint("6-digit PIN (first time only)");
+        pcPinInput.setTextColor(Ui.TEXT);
+        pcPinInput.setHintTextColor(Ui.TEXT_FAINT);
+        pcPinInput.setTextSize(14);
+        pcPinInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pcPinInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
+        pcPinInput.setBackground(Ui.stroke(Ui.BG_PAGE, Ui.STROKE, 10, 1, this));
+        pcPinInput.setPadding(dp(10), dp(8), dp(10), dp(8));
+        computerPanel.addView(pcPinInput, sized(ViewGroup.LayoutParams.MATCH_PARENT, dp(44), 8));
+        pcTrackView = Ui.text(this, "", 12, Ui.TEXT_DIM, false);
+        pcTrackView.setVisibility(View.GONE);
+        computerPanel.addView(pcTrackView);
+        content.addView(computerPanel, topMargin(14));
+
+        // Artwork.
+        int artSize = Math.min(getResources().getDisplayMetrics().widthPixels - dp(96), dp(340));
+        artSize = Math.max(dp(140), Math.min(artSize, getResources().getDisplayMetrics().heightPixels - dp(380)));
+        fullArtWrap = new FrameLayout(this);
+        fullArtWrap.setBackground(Ui.gradient(0xFF2C2C2C, 0xFF232323, 6, this));
+        fullArtWrap.setClipToOutline(true);
         fullArtworkView = new ImageView(this);
-        fullArtworkView.setImageResource(R.drawable.ic_music_note);
         fullArtworkView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        int artSize = Math.min(getResources().getDisplayMetrics().widthPixels - dp(56), dp(340));
-        content.addView(fullArtworkView, new LinearLayout.LayoutParams(artSize, artSize));
+        fullArtWrap.addView(fullArtworkView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        fullArtPlaceholder = new ImageView(this);
+        fullArtPlaceholder.setImageResource(R.drawable.ic_music_note);
+        fullArtPlaceholder.setColorFilter(0x44FFFFFF);
+        fullArtWrap.addView(fullArtPlaceholder, new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.CENTER));
+        LinearLayout.LayoutParams artParams = new LinearLayout.LayoutParams(artSize, artSize);
+        artParams.topMargin = dp(18);
+        content.addView(fullArtWrap, artParams);
 
-        fullTitleView = Ui.text(this, "Waiting for a song…", 23, Ui.TEXT, true);
+        fullTitleView = Ui.text(this, "Nothing playing", 23, Ui.TEXT, true);
         fullTitleView.setGravity(Gravity.CENTER);
         fullTitleView.setSingleLine(true);
         fullTitleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        content.addView(fullTitleView, topMargin(22));
-        fullArtistView = Ui.text(this, "", 16, Ui.TEXT_DIM, false);
+        content.addView(fullTitleView, topMargin(14));
+        fullArtistView = Ui.text(this, "", 15, Ui.TEXT_DIM, false);
         fullArtistView.setGravity(Gravity.CENTER);
         fullArtistView.setSingleLine(true);
         fullArtistView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        content.addView(fullArtistView, topMargin(6));
+        content.addView(fullArtistView, topMargin(2));
+        fullAlbumView = Ui.text(this, "", 12, Ui.TEXT_FAINT, false);
+        fullAlbumView.setGravity(Gravity.CENTER);
+        fullAlbumView.setSingleLine(true);
+        fullAlbumView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        content.addView(fullAlbumView, topMargin(2));
 
         fullSeekBar = new SeekBar(this);
         fullSeekBar.setMax(1000);
+        fullSeekBar.setProgressDrawable(getDrawable(R.drawable.seek_progress));
+        fullSeekBar.setThumb(getDrawable(R.drawable.seek_thumb));
+        fullSeekBar.setSplitTrack(false);
+        fullSeekBar.setPadding(dp(7), dp(6), dp(7), dp(6));
         fullSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
-                if (fromUser && duration > 0) fullArtistView.setContentDescription(
-                        Ui.formatTime(duration * value / 1000.0));
+                if (fromUser && duration > 0) fullElapsedView.setText(Ui.formatTime(duration * value / 1000.0));
             }
             @Override public void onStartTrackingTouch(SeekBar bar) { draggingFullSeek = true; }
             @Override public void onStopTrackingTouch(SeekBar bar) {
@@ -503,34 +582,166 @@ public final class LocalPlayerActivity extends Activity {
                 }
             }
         });
-        content.addView(fullSeekBar, topMargin(24));
-        LinearLayout times = new LinearLayout(this);
-        fullElapsedView = Ui.timeText(this, 12, Ui.TEXT_DIM);
+        content.addView(fullSeekBar, sized(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 14));
+        LinearLayout times = Ui.row(this);
+        times.setGravity(Gravity.CENTER_VERTICAL);
+        fullElapsedView = Ui.timeText(this, 11.5f, Ui.TEXT_DIM);
+        fullDurationView = Ui.timeText(this, 11.5f, Ui.TEXT_DIM);
         times.addView(fullElapsedView);
-        View timeSpace = new View(this);
-        times.addView(timeSpace, new LinearLayout.LayoutParams(0, dp(1), 1f));
-        fullDurationView = Ui.timeText(this, 12, Ui.TEXT_DIM);
-        fullDurationView.setText(Ui.formatTime(duration));
+        times.addView(new View(this), new LinearLayout.LayoutParams(0, dp(1), 1f));
         times.addView(fullDurationView);
-        content.addView(times);
+        content.addView(times, topMargin(0));
 
-        View controlsSpacer = new View(this);
-        content.addView(controlsSpacer, new LinearLayout.LayoutParams(1, 0, 1f));
-        LinearLayout controls = new LinearLayout(this);
-        controls.setGravity(Gravity.CENTER);
-        ImageView previous = miniControl(R.drawable.ic_prev, "Previous song");
-        previous.setOnClickListener(v -> sendLocalOrExternalCommand("prev", 0));
-        controls.addView(previous);
-        ImageView play = miniControl(R.drawable.ic_play, "Play or pause");
-        play.setOnClickListener(v -> sendLocalOrExternalCommand("toggle", 0));
-        fullPlayerOverlay.setTag(play);
-        controls.addView(play, new LinearLayout.LayoutParams(dp(64), dp(64)));
-        ImageView next = miniControl(R.drawable.ic_next, "Next song");
-        next.setOnClickListener(v -> sendLocalOrExternalCommand("next", 0));
-        controls.addView(next);
-        content.addView(controls);
+        // Transport.
+        LinearLayout transport = Ui.row(this);
+        transport.setGravity(Gravity.CENTER);
+        transport.addView(transportButton(R.drawable.ic_prev, "Previous", v -> sendLocalOrExternalCommand("prev", 0)));
+        transport.addView(seekButton(R.drawable.ic_back10, "Back 10 seconds", -10));
+        transport.addView(buildToggle());
+        transport.addView(seekButton(R.drawable.ic_forward10, "Forward 10 seconds", 10));
+        transport.addView(transportButton(R.drawable.ic_next, "Next", v -> sendLocalOrExternalCommand("next", 0)));
+        content.addView(transport, topMargin(10));
+
+        // Volume: the PC's volume in Computer mode, the phone's media volume otherwise.
+        LinearLayout volumeRow = Ui.row(this);
+        volumeRow.setGravity(Gravity.CENTER_VERTICAL);
+        muteButton = Ui.iconButton(this, R.drawable.ic_volume_up, Ui.TEXT_DIM, 44, 22);
+        muteButton.setContentDescription("Mute");
+        muteButton.setOnClickListener(v -> {
+            if (computerMode) sendPcCommand("mute", pcMuted ? 0 : 1);
+            else setPhoneVolume(phoneVolumePercent() > 0 ? 0 : 50);
+        });
+        volumeRow.addView(muteButton);
+        volumeBar = new SeekBar(this);
+        volumeBar.setMax(100);
+        volumeBar.setProgressDrawable(getDrawable(R.drawable.volume_progress));
+        volumeBar.setThumb(getDrawable(R.drawable.volume_thumb));
+        volumeBar.setSplitTrack(false);
+        volumeBar.setPadding(dp(6), dp(6), dp(6), dp(6));
+        volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int value, boolean fromUser) {
+                if (!fromUser) return;
+                volumeLabel.setText(value + "%");
+                if (!computerMode) setPhoneVolume(value);
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { draggingVolume = true; }
+            @Override public void onStopTrackingTouch(SeekBar bar) {
+                draggingVolume = false;
+                if (computerMode) { pcVolume = bar.getProgress(); sendPcCommand("volume", pcVolume); }
+            }
+        });
+        LinearLayout.LayoutParams volumeParams = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        volumeParams.leftMargin = dp(6);
+        volumeParams.rightMargin = dp(8);
+        volumeRow.addView(volumeBar, volumeParams);
+        volumeLabel = Ui.timeText(this, 11.5f, Ui.TEXT_DIM);
+        volumeLabel.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        volumeRow.addView(volumeLabel, new LinearLayout.LayoutParams(dp(52), dp(44)));
+        content.addView(volumeRow, topMargin(6));
+
+        // Transfer: same as tapping the other side of the switch.
+        transferButton = Ui.button(this, "Play on computer", false);
+        transferButton.setCompoundDrawablePadding(dp(8));
+        transferButton.setOnClickListener(v -> selectMode(!computerMode));
+        content.addView(transferButton, topMargin(12));
+
+        pcStatusView = Ui.text(this, "", 11, Ui.TEXT_FAINT, false);
+        pcStatusView.setGravity(Gravity.CENTER);
+        content.addView(pcStatusView, topMargin(18));
+
         root.addView(fullPlayerOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private TextView modeButton(String label, int icon) {
+        TextView button = Ui.text(this, label, 13, Ui.TEXT_DIM, true);
+        button.setGravity(Gravity.CENTER);
+        button.setCompoundDrawablesWithIntrinsicBounds(icon, 0, 0, 0);
+        button.setCompoundDrawablePadding(dp(6));
+        button.setPadding(dp(14), 0, dp(14), 0);
+        button.setClickable(true);
+        button.setFocusable(true);
+        return button;
+    }
+
+    private View transportButton(int icon, String description, View.OnClickListener click) {
+        ImageView view = Ui.iconButton(this, icon, Ui.TEXT, 44, 24);
+        view.setContentDescription(description);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(44), dp(44));
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        view.setLayoutParams(params);
+        view.setOnClickListener(click);
+        return view;
+    }
+
+    private View seekButton(int icon, String description, int seconds) {
+        FrameLayout container = new FrameLayout(this);
+        container.setBackground(Ui.circleRipple(this, 0));
+        container.setClickable(true);
+        container.setFocusable(true);
+        container.setContentDescription(description);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(44), dp(44));
+        params.leftMargin = dp(2);
+        params.rightMargin = dp(2);
+        container.setLayoutParams(params);
+        ImageView image = new ImageView(this);
+        image.setImageResource(icon);
+        image.setColorFilter(Ui.TEXT);
+        container.addView(image, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        TextView ten = Ui.text(this, "10", 7.5f, Ui.TEXT, true);
+        ten.setGravity(Gravity.CENTER);
+        container.addView(ten, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        container.setOnClickListener(v -> seekRelative(seconds));
+        return container;
+    }
+
+    private View buildToggle() {
+        FrameLayout button = new FrameLayout(this);
+        button.setBackground(Ui.circleRipple(this, 0));
+        button.setClickable(true);
+        button.setFocusable(true);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(60), dp(60));
+        params.leftMargin = dp(6);
+        params.rightMargin = dp(6);
+        button.setLayoutParams(params);
+        View circle = new View(this);
+        circle.setBackground(Ui.circle(Ui.TEXT));
+        button.addView(circle, new FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER));
+        fullToggleIcon = new ImageView(this);
+        fullToggleIcon.setImageResource(R.drawable.ic_play);
+        fullToggleIcon.setColorFilter(Color.BLACK);
+        button.addView(fullToggleIcon, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        button.setContentDescription("Play or pause");
+        button.setOnClickListener(v -> sendLocalOrExternalCommand("toggle", 0));
+        return button;
+    }
+
+    private void seekRelative(int seconds) {
+        if (computerMode) {
+            sendPcCommand(seconds < 0 ? "back" : "forward", Math.abs(seconds));
+            return;
+        }
+        double target = Math.max(0, position + seconds);
+        if (duration > 0) target = Math.min(duration - 0.5, target);
+        position = target;
+        sendLocalOrExternalCommand("seek", target);
+        updateFullPlayer();
+    }
+
+    private int phoneVolumePercent() {
+        android.media.AudioManager audio = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audio == null) return 0;
+        int max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+        return max <= 0 ? 0 : Math.round(100f * audio.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) / max);
+    }
+
+    private void setPhoneVolume(int percent) {
+        android.media.AudioManager audio = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audio == null) return;
+        int max = audio.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+        audio.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, Math.round(max * percent / 100f), 0);
+        updateFullPlayer();
     }
 
     private final Runnable fullPlayerTick = new Runnable() {
@@ -548,59 +759,147 @@ public final class LocalPlayerActivity extends Activity {
         handler.post(fullPlayerTick);
     }
 
+    /** Back to the YouTube Music page (phone mode only; in Computer mode the player is the screen). */
+    private void hideFullPlayer() {
+        if (computerMode) return;
+        fullPlayerOverlay.setVisibility(View.GONE);
+    }
+
     private void updateFullPlayer() {
         if (fullTitleView == null) return;
-        fullTitleView.setText(pageTitle);
+        boolean hasSong = pageTitle != null && !pageTitle.isEmpty();
+        fullTitleView.setText(hasSong ? pageTitle : "Nothing playing");
         fullArtistView.setText(pageArtist);
-        if (artwork != null) fullArtworkView.setImageBitmap(artwork);
-        fullSourceView.setText(computerMode ? "Playing on computer" : "Playing on this phone");
+        fullAlbumView.setText(pageAlbum);
+        fullAlbumView.setVisibility(pageAlbum.isEmpty() ? View.GONE : View.VISIBLE);
+        if (artwork != null) {
+            fullArtworkView.setImageBitmap(artwork);
+            fullArtPlaceholder.setVisibility(View.GONE);
+        } else fullArtPlaceholder.setVisibility(View.VISIBLE);
+        String pcName = pcDevice.isEmpty() ? Prefs.lastDevice(this) : pcDevice;
+        if (pcName == null || pcName.isEmpty()) pcName = "Computer";
+        fullSourceView.setText(computerMode ? pcName.toUpperCase(java.util.Locale.ROOT) : "THIS PHONE");
+        chipDot.setBackground(Ui.circle(computerMode && pcClient == null ? Ui.TEXT_FAINT : Ui.ACCENT));
         fullElapsedView.setText(Ui.formatTime(position));
         fullDurationView.setText(Ui.formatTime(duration));
-        ImageView bigPlay = (ImageView) fullPlayerOverlay.getTag();
-        bigPlay.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
-        bigPlay.setContentDescription(playing ? "Pause" : "Play");
-        if (!draggingFullSeek && duration > 0) {
-            fullSeekBar.setProgress((int) Math.round(Math.min(1, position / duration) * 1000));
+        fullToggleIcon.setImageResource(playing ? R.drawable.ic_pause : R.drawable.ic_play);
+        if (!draggingFullSeek) fullSeekBar.setProgress(duration > 0
+                ? (int) Math.round(Math.min(1, position / duration) * 1000) : 0);
+        if (!draggingVolume) {
+            int volume = computerMode ? pcVolume : phoneVolumePercent();
+            volumeBar.setProgress(volume);
+            volumeLabel.setText(volume + "%");
+            muteButton.setImageResource(volume == 0 ? R.drawable.ic_volume_off : R.drawable.ic_volume_up);
         }
     }
 
+    /** Applies the chosen source to the switch, connect card and buttons, without moving music. */
+    private void applyModeUi() {
+        boolean connected = pcClient != null;
+        phoneModeButton.setBackground(computerMode ? null : Ui.solid(Ui.ACCENT, 18, this));
+        computerModeButton.setBackground(computerMode ? Ui.solid(Ui.ACCENT, 18, this) : null);
+        phoneModeButton.setTextColor(computerMode ? Ui.TEXT_DIM : Ui.TEXT);
+        computerModeButton.setTextColor(computerMode ? Ui.TEXT : Ui.TEXT_DIM);
+        tintDrawables(phoneModeButton, computerMode ? Ui.TEXT_DIM : Ui.TEXT);
+        tintDrawables(computerModeButton, computerMode ? Ui.TEXT : Ui.TEXT_DIM);
+        computerPanel.setVisibility(computerMode && !connected ? View.VISIBLE : View.GONE);
+        pcPinInput.setVisibility(connected ? View.GONE : View.VISIBLE);
+        showOnPcIcon.setVisibility(connected ? View.VISIBLE : View.GONE);
+        sheetBack.setVisibility(computerMode ? View.INVISIBLE : View.VISIBLE);
+        transferButton.setText(computerMode ? "Play on this phone" : "Play on computer");
+        transferButton.setCompoundDrawablesWithIntrinsicBounds(
+                computerMode ? R.drawable.ic_music_note : R.drawable.ic_monitor, 0, 0, 0);
+        tintDrawables(transferButton, Ui.TEXT);
+        webView.setVisibility(computerMode ? View.INVISIBLE : View.VISIBLE);
+        if (computerMode) showFullPlayer();
+        if (pcStatusView.getText().length() == 0) pcStatusView.setText(connected
+                ? "Connected · " + pcClient.address() : "Music plays on this phone");
+        updateFullPlayer();
+    }
+
+    private static void tintDrawables(TextView view, int color) {
+        for (android.graphics.drawable.Drawable d : view.getCompoundDrawables()) {
+            if (d != null) d.mutate().setTint(color);
+        }
+    }
+
+    /**
+     * Switch where music plays. The song that is playing moves with you: same track,
+     * same position, and it only keeps playing if it was playing before.
+     */
     private void selectMode(boolean useComputer) {
         if (!modeInitialized) {
             modeInitialized = true;
-            computerMode = !useComputer;
-        }
-        if (computerMode == useComputer) {
-            computerPanel.setVisibility(useComputer ? View.VISIBLE : View.GONE);
+            computerMode = useComputer;
+            applyModeUi();
             return;
         }
-        computerMode = useComputer;
+        if (computerMode == useComputer) { applyModeUi(); return; }
         if (useComputer) {
-            localWasPlayingOnSwitch = playing;
-            if (localWasPlayingOnSwitch) runCommand("pause", 0);
-            final String videoId = currentVideoId;
-            if (pcClient != null && !videoId.isEmpty()) {
-                network.execute(() -> {
-                    RemoteClient.Result handoff = pcClient.playVideo(videoId);
-                    if (!handoff.ok()) handler.post(() -> pcStatusView.setText(
-                            "PC connected; couldn't transfer this video, using PC controls"));
-                });
-            } else if (pcClient != null && localWasPlayingOnSwitch) {
-                sendPcCommand("play", 0);
-            }
+            // Snapshot the phone before PC polling starts overwriting the shared fields.
+            phoneSnapshotId = currentVideoId;
+            phoneSnapshotPosition = position;
+            phoneSnapshotPlaying = playing;
+            computerMode = true;
+            if (pcClient == null) {
+                pendingTransferToPc = true;
+                pcStatusView.setText("Connect to your PC to move the music there");
+                pcAddressInput.requestFocus();
+            } else transferToPc();
         } else {
-            pcWasPlayingOnSwitch = pcCurrentlyPlaying;
-            if (pcClient != null && pcWasPlayingOnSwitch) sendPcCommand("pause", 0);
-            if (pcWasPlayingOnSwitch && !currentVideoId.isEmpty()) {
-                runCommand("openVideo", 0);
-            } else if (pcWasPlayingOnSwitch) runCommand("play", 0);
+            pendingTransferToPc = false;
+            computerMode = false;
+            transferToPhone();
         }
-        webView.setVisibility(useComputer ? View.INVISIBLE : View.VISIBLE);
-        computerPanel.setVisibility(useComputer ? View.VISIBLE : View.GONE);
-        phoneModeButton.setBackground(Ui.ripple(useComputer ? Ui.BG_PLAYER : Ui.ACCENT, 10, this));
-        computerModeButton.setBackground(Ui.ripple(useComputer ? Ui.ACCENT : Ui.BG_PLAYER, 10, this));
-        phoneModeButton.setTextColor(useComputer ? Ui.TEXT_DIM : Ui.TEXT);
-        computerModeButton.setTextColor(useComputer ? Ui.TEXT : Ui.TEXT_DIM);
-        if (useComputer && pcClient == null) pcAddressInput.requestFocus();
+        applyModeUi();
+    }
+
+    private void transferToPc() {
+        pendingTransferToPc = false;
+        final RemoteClient client = pcClient;
+        if (client == null) return;
+        final String videoId = phoneSnapshotId;
+        final double at = phoneSnapshotPosition;
+        final boolean wasPlaying = phoneSnapshotPlaying;
+        if (wasPlaying && !PhoneMediaListenerService.dispatch("pause", 0)) runCommand("pause", 0);
+        pcStatusView.setText(videoId.isEmpty() ? "Controlling your PC" : "Moving the song to your PC…");
+        network.execute(() -> {
+            RemoteClient.Result result = videoId.isEmpty()
+                    ? (wasPlaying ? client.command("play") : client.ping())
+                    : client.playVideo(videoId, at, wasPlaying);
+            handler.post(() -> {
+                if (!result.ok()) pcStatusView.setText("Couldn't reach the PC; music stays paused on the phone");
+                else pcStatusView.setText("Playing on " + client.address());
+                pcPoll.run();
+            });
+        });
+    }
+
+    private void transferToPhone() {
+        final RemoteClient client = pcClient;
+        final String videoId = pcVideoId;
+        final double at = pcPosition;
+        final boolean wasPlaying = pcCurrentlyPlaying;
+        if (client != null && wasPlaying) sendPcCommand("pause", 0);
+        if (!videoId.isEmpty()) openOnPhone(videoId, at, wasPlaying);
+        else if (wasPlaying) runCommand("play", 0);
+        artwork = null;
+        lastArtworkUrl = "";
+        pageAlbum = "";
+        pcStatusView.setText(client == null ? "Music plays on this phone"
+                : "PC connected · " + client.address() + " · music moved to this phone");
+        fullPlayerOverlay.setVisibility(View.GONE);
+    }
+
+    /** Load a song in the phone's YouTube Music page and resume it at {@code at} seconds. */
+    private void openOnPhone(String videoId, double at, boolean play) {
+        WebView current = sharedWebView;
+        if (current == null) return;
+        String id = safeJsonString(videoId);
+        String script = "(()=>{try{sessionStorage.setItem('pearLiteResume',JSON.stringify({id:'" + id
+                + "',t:" + safeNumber(at) + ",play:" + play + "}))}catch(e){}"
+                + "location.href='https://music.youtube.com/watch?v='+encodeURIComponent('" + id + "')})()";
+        current.evaluateJavascript(script, null);
     }
 
     private void loadArtworkForCard(String url) {
@@ -614,22 +913,20 @@ public final class LocalPlayerActivity extends Activity {
                 Bitmap bitmap;
                 try (java.io.InputStream in = connection.getInputStream()) { bitmap = BitmapFactory.decodeStream(in); }
                 finally { connection.disconnect(); }
-                if (bitmap != null) runOnUiThread(() -> artworkView.setImageBitmap(bitmap));
+                if (bitmap != null) runOnUiThread(() -> {
+                    if (!url.equals(lastArtworkUrl)) return;
+                    artwork = bitmap;
+                    artworkView.setImageBitmap(bitmap);
+                    updateFullPlayer();
+                });
             } catch (Exception ignored) { }
         }, "pear-lite-pc-art").start();
     }
 
-    private void addPcControl(LinearLayout row, String label, String command) {
-        TextView button = Ui.text(this, label, 12, Ui.TEXT, true);
-        button.setGravity(Gravity.CENTER);
-        button.setBackground(Ui.ripple(Ui.BG_SURFACE_HI, 10, this));
-        button.setPadding(dp(14), dp(8), dp(14), dp(8));
-        button.setOnClickListener(v -> sendPcCommand(command, 0));
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
-        params.leftMargin = dp(4);
-        params.rightMargin = dp(4);
-        row.addView(button, params);
+    private LinearLayout.LayoutParams sized(int width, int height, int topDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(width, height);
+        params.topMargin = dp(topDp);
+        return params;
     }
 
     private void connectPc() {
@@ -681,8 +978,10 @@ public final class LocalPlayerActivity extends Activity {
         handler.post(() -> {
             pcClient = candidate;
             pcPinInput.setVisibility(View.GONE);
-            pcStatusView.setText("PC connected · " + candidate.address());
-            pcPoll.run();
+            pcStatusView.setText("Connected · " + candidate.address());
+            applyModeUi();
+            if (pendingTransferToPc && computerMode) transferToPc();
+            else pcPoll.run();
         });
     }
 
@@ -757,7 +1056,9 @@ public final class LocalPlayerActivity extends Activity {
     }
 
     private void updateFromPage(String title, String artist, double pos, double dur, boolean isPlaying, String artUrl, String videoId) {
+        if (computerMode) return;
         currentVideoId = videoId == null ? "" : videoId;
+        pageAlbum = "";
         pageTitle = title == null || title.trim().isEmpty() ? "YouTube Music" : title.trim();
         pageArtist = artist == null || artist.trim().isEmpty() ? "Play music in YouTube Music" : artist.trim();
         position = Math.max(0, pos);

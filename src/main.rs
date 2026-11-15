@@ -809,12 +809,14 @@ impl App {
                 self.page_cmd("mute", mute.map(|on| if on { 1.0 } else { 0.0 }).unwrap_or(-1.0))
             }
             remote::Command::Show => self.show(),
-            remote::Command::PlayVideo(video_id) => {
+            remote::Command::PlayVideo(video_id, at, play) => {
+                // The page reloads on navigation, so leave the resume point in sessionStorage;
+                // inject.js picks it up on the new page, seeks there and plays (or stays paused).
                 let id = serde_json::to_string(&video_id).unwrap_or_else(|_| "\"\"".into());
                 let _ = self.webview.evaluate_script(&format!(
-                    "location.href='https://music.youtube.com/watch?v='+{id}"
+                    "try{{sessionStorage.setItem('pearLiteResume',JSON.stringify({{id:{id},t:{at},play:{play}}}))}}catch(e){{}}\
+                     location.href='https://music.youtube.com/watch?v='+encodeURIComponent({id})"
                 ));
-                self.page_cmd("play", 0.0);
             },
         }
     }

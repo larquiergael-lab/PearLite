@@ -122,11 +122,14 @@ final class RemoteClient {
         return command(cmd, 0);
     }
 
-    Result playVideo(String videoId) {
+    /** Open {@code videoId} on the PC at {@code atSeconds}; {@code play} = keep playing. */
+    Result playVideo(String videoId, double atSeconds, boolean play) {
         JSONObject body = new JSONObject();
         try {
             body.put("cmd", "play_video");
             body.put("videoId", videoId);
+            body.put("arg", Double.isNaN(atSeconds) || Double.isInfinite(atSeconds) ? 0 : Math.max(0, atSeconds));
+            body.put("play", play);
         } catch (JSONException ignored) { }
         return request("POST", "/api/command", body.toString(), true);
     }
@@ -267,7 +270,6 @@ final class RemoteClient {
                     state.artist = string(track, "artist");
                     state.album = string(track, "album");
                     state.art = string(track, "art");
-                    state.videoId = string(track, "videoId");
                     state.videoId = string(track, "videoId");
                 }
                 state.hasTrack = json.optBoolean("hasTrack", false) && !state.title.isEmpty();

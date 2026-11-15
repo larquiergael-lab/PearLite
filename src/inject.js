@@ -8,6 +8,27 @@
     try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
   };
 
+  // ------------------------------------------------- resume a song from the phone
+  // The phone remote's "Play on computer" leaves {id, t, play} here before navigating.
+  (() => {
+    let r = null;
+    try { r = JSON.parse(sessionStorage.getItem('pearLiteResume') || 'null'); } catch (_) {}
+    if (!r || !r.id || new URLSearchParams(location.search).get('v') !== r.id) return;
+    sessionStorage.removeItem('pearLiteResume');
+    let tries = 0;
+    const go = () => {
+      const v = document.querySelector('video');
+      if (v && v.readyState >= 1) {
+        if (r.t > 1 && (!isFinite(v.duration) || r.t < v.duration - 2)) v.currentTime = r.t;
+        if (r.play) v.play().catch(() => {}); else v.pause();
+        return;
+      }
+      if (++tries < 80) setTimeout(go, 250);
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
+    else go();
+  })();
+
   // ---------------------------------------------------------------- ad block
   // Same idea as uBlock Origin's json-prune: drop ad payloads from player responses
   // before the player sees them. Hooks are Proxies so they still look native.

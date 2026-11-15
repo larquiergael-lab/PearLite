@@ -47,7 +47,8 @@ pub enum Command {
     Mute(Option<bool>),
     Show,
     /// Load and play a specific YouTube Music video ID on the desktop player.
-    PlayVideo(String),
+    /// Open a song, resume it at the given second, and play it if `bool` is true.
+    PlayVideo(String, f64, bool),
 }
 
 type Sink = Box<dyn Fn(Command) + Send + Sync + 'static>;
@@ -257,6 +258,8 @@ impl SharedState {
             arg: Option<f64>,
             #[serde(default, rename = "videoId")]
             video_id: Option<String>,
+            #[serde(default)]
+            play: Option<bool>,
         }
         let Ok(req) = serde_json::from_slice::<Req>(body) else {
             return Response::json(400, json!({ "ok": false, "error": "bad_command" }));
@@ -274,7 +277,7 @@ impl SharedState {
                 let Some(id) = req.video_id.filter(|id| {
                     !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 }) else { return bad() };
-                Command::PlayVideo(id)
+                Command::PlayVideo(id, arg.unwrap_or(0.0).clamp(0.0, MAX_SEEK), req.play.unwrap_or(true))
             }
             "seek" => {
                 let Some(a) = arg else { return bad() };
@@ -776,7 +779,7 @@ mod tests {
 
     #[test]
     fn commands_are_parsed_and_forwarded() {
-        let cases: [(&str, Command); 14] = [
+        let cases: [(&str, Command); 16] = [
             (r#"{"cmd":"play"}"#, Command::Play),
             (r#"{"cmd":"pause"}"#, Command::Pause),
             (r#"{"cmd":"toggle"}"#, Command::Toggle),
@@ -791,6 +794,8 @@ mod tests {
             (r#"{"cmd":"volume","arg":130}"#, Command::Volume(100)),
             (r#"{"cmd":"volume","arg":-5}"#, Command::Volume(0)),
             (r#"{"cmd":"show"}"#, Command::Show),
+            (r#"{"cmd":"play_video","videoId":"dQw4w9WgXcQ"}"#, Command::PlayVideo("dQw4w9WgXcQ".into(), 0.0, true)),
+            (r#"{"cmd":"play_video","videoId":"a-b_c","arg":83.5,"play":false}"#, Command::PlayVideo("a-b_c".into(), 83.5, false)),
         ];
         let (state, commands) = state();
         for (body, expected) in cases {
@@ -831,6 +836,9 @@ mod tests {
             r#"{"cmd":"volume"}"#,
             r#"{"cmd":"seek","arg":"ten"}"#,
             r#"{"cmd":"mute","arg":"yes"}"#,
+            r#"{"cmd":"play_video"}"#,
+            r#"{"cmd":"play_video","videoId":""}"#,
+            r#"{"cmd":"play_video","videoId":"x';alert(1)//"}"#,
         ] {
             let (status, json) = post(&state, "/api/command", Some(TOKEN), body);
             assert_eq!(status, 400, "{body}");
