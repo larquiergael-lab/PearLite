@@ -5,7 +5,13 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.media.AudioManager;
+import android.net.wifi.WifiManager;
+import android.os.PowerManager;
 import android.graphics.Bitmap;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -26,6 +32,14 @@ public final class LocalPlaybackService extends Service {
     private boolean playing;
     private long positionMs;
     private long durationMs;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+    /** Headphones unplugged / Bluetooth dropped: pause instead of blasting the speaker. */
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (playing) LocalPlayerActivity.dispatchCommand("pause", 0);
+        }
+    };
 
     @Override public void onCreate() {
         super.onCreate();
@@ -42,7 +56,34 @@ public final class LocalPlaybackService extends Service {
         });
         session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         session.setActive(true);
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        if (power != null) {
+            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PearLite:playback");
+            wakeLock.setReferenceCounted(false);
+        }
+        WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (wifi != null) {
+            wifiLock = wifi.createWifiLock(Build.VERSION.SDK_INT >= 29
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY : WifiManager.WIFI_MODE_FULL_HIGH_PERF, "PearLite:playback");
+            wifiLock.setReferenceCounted(false);
+        }
+        IntentFilter noisy = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisyReceiver, noisy, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(noisyReceiver, noisy);
         publish();
+    }
+
+    /** Keep the CPU and Wi-Fi awake only while music is actually playing. */
+    private void updateLocks() {
+        try {
+            if (playing) {
+                if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(6 * 60 * 60 * 1000L);
+                if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+            } else {
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+            }
+        } catch (RuntimeException ignored) { }
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -65,6 +106,9 @@ public final class LocalPlaybackService extends Service {
     @Override public IBinder onBind(Intent intent) { return null; }
 
     @Override public void onDestroy() {
+        try { unregisterReceiver(noisyReceiver); } catch (RuntimeException ignored) { }
+        playing = false;
+        updateLocks();
         if (session != null) { session.setActive(false); session.release(); session = null; }
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE); else stopForeground(true);
         if (instance == this) instance = null;
@@ -88,6 +132,7 @@ public final class LocalPlaybackService extends Service {
         playing = isPlaying;
         positionMs = secondsToMs(position);
         durationMs = secondsToMs(duration);
+        updateLocks();
         publish();
     }
 

@@ -125,8 +125,8 @@ public final class LocalPlayerActivity extends Activity {
             String script;
             switch (command) {
                 case "play": script = "document.querySelector('video')?.play()"; break;
-                case "pause": script = "document.querySelector('video')?.pause()"; break;
-                case "toggle": script = "(()=>{const v=document.querySelector('video');if(v)v.paused?v.play():v.pause()})()"; break;
+                case "pause": script = "window.__pearLiteUserPauseAt=Date.now();document.querySelector('video')?.pause()"; break;
+                case "toggle": script = "window.__pearLiteUserPauseAt=Date.now();(()=>{const v=document.querySelector('video');if(v)v.paused?v.play():v.pause()})()"; break;
                 case "next": script = "document.querySelector('.next-button')?.click()"; break;
                 case "prev": script = "document.querySelector('.previous-button')?.click()"; break;
                 case "seek": script = "(()=>{const v=document.querySelector('video');if(v)v.currentTime=" + safeNumber(argument) + "})()"; break;
@@ -175,9 +175,18 @@ public final class LocalPlayerActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                super.onPageStarted(view, url, favicon);
+                if (url != null && url.startsWith("https://music.youtube.com")) {
+                    view.evaluateJavascript(BACKGROUND_SCRIPT, null);
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 if (url != null && url.startsWith("https://music.youtube.com")) {
+                    view.evaluateJavascript(BACKGROUND_SCRIPT, null);
                     view.evaluateJavascript(MEDIA_REPORT_SCRIPT, null);
                     view.evaluateJavascript(AD_BLOCK_SCRIPT, null);
                 }
@@ -216,9 +225,13 @@ public final class LocalPlayerActivity extends Activity {
         serviceStarted = true;
     }
 
+    /** Keeps YouTube Music playing with the screen locked: the page always sees itself as visible,
+     *  and a pause the user did not ask for while the screen is off is undone. */
+    private static final String BACKGROUND_SCRIPT = "(() => { if (window.__pearLiteBg) return; window.__pearLiteBg = true; const hd = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); window.__pearLiteReallyHidden = () => { try { return !!hd.get.call(document); } catch (e) { return false; } }; try { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' }); Object.defineProperty(document, 'webkitHidden', { configurable: true, get: () => false }); Object.defineProperty(document, 'webkitVisibilityState', { configurable: true, get: () => 'visible' }); } catch (e) {} const block = e => e.stopImmediatePropagation(); for (const t of ['visibilitychange', 'webkitvisibilitychange', 'freeze']) window.addEventListener(t, block, true); document.addEventListener('pause', ev => { const v = ev.target; if (!(v instanceof HTMLMediaElement) || v.ended) return; if (Date.now() - (window.__pearLiteUserPauseAt || 0) < 3000) return; if (!window.__pearLiteReallyHidden()) return; setTimeout(() => { if (v.paused && !v.ended) v.play().catch(() => {}); }, 250); }, true); })()";
+
     private static final String AD_BLOCK_SCRIPT = "(() => { if (window.__pearLiteMobileAdBlock) return; window.__pearLiteMobileAdBlock=true; const css='.ytp-ad-overlay-container,.ytp-ad-text-overlay,.ytmusic-ad-slot-renderer,ytmusic-display-ad-renderer,ytmusic-promoted-sparkles-web-renderer{display:none!important;visibility:hidden!important}'; const addStyle=()=>{if(!document.getElementById('pear-lite-mobile-adblock')){const s=document.createElement('style');s.id='pear-lite-mobile-adblock';s.textContent=css;(document.head||document.documentElement).appendChild(s)}}; const prune=o=>{if(!o||typeof o!=='object')return;for(const k of ['adPlacements','adSlots','playerAds','adBreakHeartbeatParams'])delete o[k];if(o.playerResponse)prune(o.playerResponse)}; try{const parse=JSON.parse;JSON.parse=new Proxy(parse,{apply(t,self,args){const r=Reflect.apply(t,self,args);try{prune(r)}catch(e){}return r}});const json=Response.prototype.json;Response.prototype.json=new Proxy(json,{apply(t,self,args){return Reflect.apply(t,self,args).then(r=>{try{prune(r)}catch(e){}return r})}})}catch(e){} let saved=null; const deep=(root,sel)=>{try{const found=root.querySelector(sel);if(found)return found;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const nested=deep(el.shadowRoot,sel);if(nested)return nested}}catch(e){}return null};const skip=()=>{const p=deep(document,'#movie_player');if(!p||!p.classList.contains('ad-showing')){if(saved){const v=deep(document,'video');if(v){v.muted=saved.muted;v.playbackRate=saved.rate}saved=null}addStyle();return}const b=deep(document,'.ytp-skip-ad-button')||deep(document,'.ytp-ad-skip-button')||deep(document,'.ytp-ad-skip-button-modern');if(b){b.click();return}const v=deep(document,'video');if(v){if(!saved)saved={muted:v.muted,rate:v.playbackRate};v.muted=true;v.playbackRate=16}}; new MutationObserver(skip).observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});setInterval(skip,500);addStyle(); })()";
 
-    private static final String MEDIA_REPORT_SCRIPT = "(() => { if (window.__pearLitePhoneReport) return; window.__pearLitePhoneReport = true; const deep=(root,sel)=>{try{const direct=root.querySelector(sel);if(direct)return direct;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const found=deep(el.shadowRoot,sel);if(found)return found}}catch(e){}return null}; const send=()=>{if(!window.PearLitePhone)return;const m=navigator.mediaSession&&navigator.mediaSession.metadata;const v=deep(document,'video');let title=m&&m.title||deep(document,'ytmusic-player-bar .title')?.textContent?.trim()||deep(document,'ytmusic-player-bar #title')?.textContent?.trim()||'';if(!title){title=(document.title||'').replace(/\\s*[-|]\\s*YouTube Music.*$/i,'').trim()}const artist=m&&m.artist||deep(document,'ytmusic-player-bar .byline')?.textContent?.trim()||deep(document,'ytmusic-player-bar #byline')?.textContent?.trim()||'';const img=deep(document,'ytmusic-player-bar img');const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(img&&(img.currentSrc||img.src)||'');try{PearLitePhone.report(title,artist,v?v.currentTime||0:0,v&&Number.isFinite(v.duration)?v.duration:0,!!(v&&!v.paused&&!v.ended),art)}catch(e){}};document.addEventListener('play',send,true);document.addEventListener('pause',send,true);document.addEventListener('timeupdate',send,true);document.addEventListener('loadedmetadata',send,true);setInterval(send,1000);send();})()";
+    private static final String MEDIA_REPORT_SCRIPT = "(() => { if (window.__pearLitePhoneReport) return; window.__pearLitePhoneReport = true; const deep=(root,sel)=>{try{const direct=root.querySelector(sel);if(direct)return direct;for(const el of root.querySelectorAll('*'))if(el.shadowRoot){const found=deep(el.shadowRoot,sel);if(found)return found}}catch(e){}return null}; const send=()=>{if(!window.PearLitePhone)return;const m=navigator.mediaSession&&navigator.mediaSession.metadata;const v=deep(document,'video');let title=m&&m.title||deep(document,'ytmusic-player-bar .title')?.textContent?.trim()||deep(document,'ytmusic-player-bar #title')?.textContent?.trim()||'';if(!title){title=(document.title||'').replace(/\\s*[-|]\\s*YouTube Music.*$/i,'').trim()}const artist=m&&m.artist||deep(document,'ytmusic-player-bar .byline')?.textContent?.trim()||deep(document,'ytmusic-player-bar #byline')?.textContent?.trim()||'';const img=deep(document,'ytmusic-player-bar img');const art=m&&m.artwork&&m.artwork.length?m.artwork[m.artwork.length-1].src:(img&&(img.currentSrc||img.src)||'');try{PearLitePhone.report(title,artist,v?v.currentTime||0:0,v&&Number.isFinite(v.duration)?v.duration:0,!!(v&&!v.paused&&!v.ended),art,new URLSearchParams(location.search).get('v')||'')}catch(e){}};document.addEventListener('play',send,true);document.addEventListener('pause',send,true);document.addEventListener('timeupdate',send,true);document.addEventListener('loadedmetadata',send,true);setInterval(send,1000);send();})()";
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -260,8 +273,8 @@ public final class LocalPlayerActivity extends Activity {
         String script;
         switch (command) {
             case "play": script = "(()=>{const v=document.querySelector('video');if(v&&v.paused){v.play().catch(()=>document.querySelector('#play-pause-button')?.click())}else if(!v)document.querySelector('#play-pause-button')?.click()})()"; break;
-            case "pause": script = "(()=>{const v=document.querySelector('video');if(v&&!v.paused)v.pause();else if(!v)document.querySelector('#play-pause-button')?.click()})()"; break;
-            case "toggle": script = "(()=>{const v=document.querySelector('video');if(v){if(v.paused)v.play();else v.pause()}else document.querySelector('#play-pause-button')?.click()})()"; break;
+            case "pause": script = "window.__pearLiteUserPauseAt=Date.now();(()=>{const v=document.querySelector('video');if(v&&!v.paused)v.pause();else if(!v)document.querySelector('#play-pause-button')?.click()})()"; break;
+            case "toggle": script = "window.__pearLiteUserPauseAt=Date.now();(()=>{const v=document.querySelector('video');if(v){if(v.paused)v.play();else v.pause()}else document.querySelector('#play-pause-button')?.click()})()"; break;
             case "next": script = "document.querySelector('.next-button')?.click()"; break;
             case "prev": script = "document.querySelector('.previous-button')?.click()"; break;
             case "seek": script = "(()=>{const v=document.querySelector('video');if(v)v.currentTime=" + safeNumber(argument) + "})()"; break;
