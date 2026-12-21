@@ -11,8 +11,9 @@
 .EXAMPLE
   pwsh -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
   ..\android\build.ps1 -Install     # build, then adb install -r if a phone is attached
+  ..\android\build.ps1 -Release     # sign with the private release key; asks for its password
 #>
-param([switch]$Install)
+param([switch]$Install, [switch]$Release)
 
 $ErrorActionPreference = 'Continue'
 $android = $PSScriptRoot
@@ -23,6 +24,11 @@ $res = Join-Path $android 'res'
 $src = Join-Path $android 'src'
 $keystore = Join-Path $android 'keystore\pearlite.jks'
 $apk = Join-Path $dist 'PearLiteRemote.apk'
+if ($Release) {
+    # The release key lives outside the repository and is never created here: losing or
+    # replacing it means installed copies can no longer be updated.
+    $keystore = if ($env:PEARLITE_KEYSTORE) { $env:PEARLITE_KEYSTORE } else { Join-Path $env:USERPROFILE '.pearlite\release.jks' }
+}
 
 function Fail([string]$Message) {
     Write-Host "FAIL: $Message" -ForegroundColor Red
@@ -51,6 +57,10 @@ function Find-Sdk {
         if ($candidate -and (Test-Path (Join-Path $candidate 'platforms'))) { return $candidate }
     }
     return $null
+}
+
+if ($Release -and -not (Test-Path $keystore)) {
+    Fail "Release key not found: $keystore. See 'Release signing' in android\README.md."
 }
 
 # ---------------------------------------------------------------- toolchain ---
@@ -242,22 +252,25 @@ if (-not (Test-Path $keystore)) {
     Pass 'signing keystore already present'
 }
 if (Test-Path $apk) { Remove-Item $apk -Force }
+# Release: use PEARLITE_KEYSTORE_PASSWORD when set (automation), otherwise apksigner asks.
+$passArgs = if (-not $Release) { @('--ks-pass', 'pass:pearlite', '--key-pass', 'pass:pearlite') }
+    elseif ($env:PEARLITE_KEYSTORE_PASSWORD) { @('--ks-pass', 'env:PEARLITE_KEYSTORE_PASSWORD') }
+    else { @() }
 # --min-sdk-version 21: the APK manifest still declares minSdk 26, but telling
 # apksigner to produce/verify the legacy JAR (v1) signature as well means the
 # APK is signed with all three schemes and can be inspected with v1 enabled.
-Invoke-Native 'apksigner sign -> dist\PearLiteRemote.apk' $apksigner @(
+Invoke-Native 'apksigner sign -> dist\PearLiteRemote.apk' $apksigner (@(
     'sign',
     '--ks', $keystore,
-    '--ks-key-alias', 'pearlite',
-    '--ks-pass', 'pass:pearlite',
-    '--key-pass', 'pass:pearlite',
+    '--ks-key-alias', 'pearlite'
+) + $passArgs + @(
     '--v1-signing-enabled', 'true',
     '--v2-signing-enabled', 'true',
     '--v3-signing-enabled', 'true',
     '--min-sdk-version', '21',
     '--out', $apk,
     $alignedApk
-)
+))
 if (-not (Test-Path $apk)) { Fail "apksigner did not produce $apk" }
 
 # ------------------------------------------------------------- verification ----

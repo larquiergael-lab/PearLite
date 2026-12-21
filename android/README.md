@@ -58,6 +58,20 @@ key only; replace it for distribution. Each machine creates its own key, and
 Android won't update an installed app with an APK signed by a different key:
 uninstall the old one first.
 
+### Release signing
+
+Published APKs use a private key kept outside the repository, by default
+`%USERPROFILE%\.pearlite\release.jks` (set `PEARLITE_KEYSTORE` to use another path). Create it once
+with the JDK's `keytool`, which asks for a password:
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.pearlite"
+keytool -genkeypair -keystore "$env:USERPROFILE\.pearlite\release.jks" -alias pearlite -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Pear Lite Remote,O=Pear Lite"
+```
+
+Then build with `.\android\build.ps1 -Release`, which asks for that password. Back up the key file and its
+password: without them, nobody can publish an update that installs over an existing copy.
+
 ## Install on a phone
 
 1. Enable USB debugging, connect the phone and run
