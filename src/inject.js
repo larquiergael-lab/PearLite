@@ -8,6 +8,10 @@
     try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
   };
 
+  // YouTube Music asks "Leave site?" when the page changes while music plays. The prompt froze the
+  // player whenever the phone sent another song. This listener runs first and hides the event.
+  window.addEventListener('beforeunload', (e) => e.stopImmediatePropagation(), true);
+
   // ------------------------------------------------- resume a song from the phone
   // The phone remote's "Play on computer" leaves {id, t, play} here before navigating.
   (() => {
