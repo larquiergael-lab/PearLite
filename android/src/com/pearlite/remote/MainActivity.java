@@ -991,9 +991,10 @@ public final class MainActivity extends Activity {
                                     return;
                                 }
                                 if (result.unauthorized()) {
+                                    // Clear first: any text change hides the error again.
+                                    pinEdit.setText("");
                                     error.setText("Wrong PIN. Try again.");
                                     error.setVisibility(View.VISIBLE);
-                                    pinEdit.setText("");
                                     pinEdit.requestFocus();
                                     showKeyboard(pinEdit);
                                 } else if (result.status == 403) {
