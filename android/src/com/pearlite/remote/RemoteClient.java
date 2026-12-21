@@ -170,7 +170,7 @@ final class RemoteClient {
             if (body != null) {
                 byte[] bytes = body.getBytes(UTF_8);
                 connection.setDoOutput(true);
-                connection.setFixedLengthStreamingMode(bytes.length);
+                // No streaming mode: with it, a 401 reply (wrong PIN) can surface as a connection error.
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                 OutputStream out = connection.getOutputStream();
                 try {
