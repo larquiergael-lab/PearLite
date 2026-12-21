@@ -2,7 +2,8 @@
 (() => {
   const CFG = window.__PEAR_LITE_CFG__ || {};
   delete window.__PEAR_LITE_CFG__;
-  if (window.__pearLite || location.hostname !== 'music.youtube.com') return;
+  const SITE = { 'music.youtube.com': 'music', 'www.youtube.com': 'youtube' }[location.hostname];
+  if (window.__pearLite || !SITE) return;
 
   const post = (msg) => {
     try { window.ipc.postMessage(JSON.stringify(msg)); } catch (_) {}
@@ -13,12 +14,12 @@
   window.addEventListener('beforeunload', (e) => e.stopImmediatePropagation(), true);
 
   // ------------------------------------------------- resume a song from the phone
-  // The phone remote's "Play on computer" leaves {id, t, play} here before navigating.
-  (() => {
-    let r = null;
-    try { r = JSON.parse(sessionStorage.getItem('pearLiteResume') || 'null'); } catch (_) {}
-    if (!r || !r.id || new URLSearchParams(location.search).get('v') !== r.id) return;
-    sessionStorage.removeItem('pearLiteResume');
+  // The host opens a song from the phone with #pearlite=<seconds>,<1 to play or 0 to pause>.
+  const resume = () => {
+    const m = /^#pearlite=([\d.]+),([01])$/.exec(location.hash);
+    if (!m) return;
+    const r = { t: Number(m[1]), play: m[2] === '1' };
+    history.replaceState(history.state, '', location.pathname + location.search);
     let tries = 0;
     const go = () => {
       const v = document.querySelector('video');
@@ -31,7 +32,10 @@
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go, { once: true });
     else go();
-  })();
+  };
+  resume();
+  // The same song again only changes the fragment, which doesn't reload the page.
+  window.addEventListener('hashchange', resume);
 
   // ---------------------------------------------------------------- ad block
   // Same idea as uBlock Origin's json-prune: drop ad payloads from player responses
@@ -48,6 +52,16 @@
         const r = Reflect.apply(target, self, args);
         try { prune(r); } catch (_) {}
         return r;
+      },
+    });
+    // YouTube puts the first player response into the page itself.
+    let initial;
+    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+      configurable: true,
+      get: () => initial,
+      set(v) {
+        try { prune(v); } catch (_) {}
+        initial = v;
       },
     });
     Response.prototype.json = new Proxy(Response.prototype.json, {
@@ -111,7 +125,7 @@
     const key = [md.title, md.artist, md.album, art, videoId].join('\u0000');
     if (key === lastMetaKey) return;
     lastMetaKey = key;
-    post({ t: 'meta', title: md.title || '', artist: md.artist || '', album: md.album || '', art, video_id: videoId });
+    post({ t: 'meta', title: md.title || '', artist: md.artist || '', album: md.album || '', art, video_id: videoId, site: SITE });
   }
 
   let lastStateAt = 0;
@@ -184,9 +198,9 @@
           if (!v || v.paused) return;
           return call('pause') || click('#play-pause-button') || v.pause();
         case 'next':
-          return call('nexttrack') || click('.next-button');
+          return call('nexttrack') || click('.next-button, .ytp-next-button');
         case 'prev':
-          return call('previoustrack') || click('.previous-button');
+          return call('previoustrack') || click('.previous-button, .ytp-prev-button');
         case 'seek':
           return call('seekto', { seekTime: arg }) || (v && (v.currentTime = arg));
         // The phone remote sets the YouTube Music player volume (0..100) and unmutes, the
@@ -220,7 +234,7 @@
   };
 
   // ------------------------------------------------------------ user styles
-  if (CFG.css) {
+  if (CFG.css && SITE === 'music') {
     const add = () => {
       const s = document.createElement('style');
       s.id = 'pear-lite-custom-css';

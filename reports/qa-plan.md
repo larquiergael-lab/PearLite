@@ -1,5 +1,8 @@
 # QA plan — Pear Lite phone remote (protocol v1) + Pear Lite Remote APK
 
+> **Historical.** This plan covers protocol v1, which was replaced before release by the encrypted v2
+> (see `docs/phone-remote.md`, section 7, for the current checks). `tools\qa\mock_remote.mjs` is v1 only too.
+
 Status: **Phase A complete** (harnesses built and self-tested). Phase B runs once task-1/task-2
 are complete and no Pear Lite instance is running.
 

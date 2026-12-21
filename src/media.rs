@@ -12,6 +12,25 @@ pub struct Track {
     pub album: String,
     pub art: String,
     pub video_id: String,
+    pub site: Site,
+}
+
+/// Which player a video belongs to: YouTube Music or YouTube itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Site {
+    #[default]
+    Music,
+    Youtube,
+}
+
+impl Site {
+    pub fn home(self) -> &'static str {
+        match self {
+            Site::Music => "https://music.youtube.com/",
+            Site::Youtube => "https://www.youtube.com/",
+        }
+    }
 }
 
 pub struct Smtc(MediaControls);

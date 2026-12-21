@@ -1,12 +1,14 @@
 //! LAN phone remote: a tiny HTTP/1.1 + UDP-discovery server that lets the Pear Lite
 //! Remote Android app see what is playing and control it. The wire format is fixed by
-//! `docs/phone-remote.md` (protocol v1).
+//! `docs/phone-remote.md` (protocol v2). Apart from pairing, everything is encrypted: see
+//! `secure.rs`.
 //!
 //! The server runs on its own threads and never touches the WebView: page state flows in
 //! through [`SharedState`] setters (called on the UI thread) and commands go out through the
 //! sink installed by `main.rs`, which posts them to the tao event loop.
 
-use crate::media::Track;
+use crate::media::{Site, Track};
+use crate::secure::{hex, unhex, PairError, Phone, Vault};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
@@ -16,17 +18,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Protocol version advertised in every response and in the discovery datagram.
-pub const API: u32 = 1;
+pub const API: u32 = 2;
 pub const APP_NAME: &str = "Pear Lite";
 /// Discovery is a fixed port, unlike the HTTP port.
 pub const DISCOVERY_PORT: u16 = 8766;
-pub const DISCOVERY_REQUEST: &[u8] = b"PEARLITE_DISCOVER/1";
+pub const DISCOVERY_REQUEST: &[u8] = b"PEARLITE_DISCOVER/2";
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
-/// Wrong PINs in a row before the pair endpoint locks out.
-const PIN_ATTEMPTS: u32 = 5;
-const PIN_LOCKOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for absolute seeks; the page clamps to the real duration anyway.
 const MAX_SEEK: f64 = 86_400.0;
@@ -46,21 +45,21 @@ pub enum Command {
     /// `None` = toggle, `Some(true)` = mute, `Some(false)` = unmute.
     Mute(Option<bool>),
     Show,
-    /// Load and play a specific YouTube Music video ID on the desktop player.
-    /// Open a song, resume it at the given second, and play it if `bool` is true.
-    PlayVideo(String, f64, bool),
+    /// Open a song or video, resume it at the given second, and play it if `bool` is true.
+    PlayVideo(Site, String, f64, bool),
 }
 
 type Sink = Box<dyn Fn(Command) + Send + Sync + 'static>;
+type OnPaired = Box<dyn Fn(Phone) + Send + Sync + 'static>;
 
 /// Everything the HTTP threads need: identity, credentials and the latest playback state.
 pub struct SharedState {
     inner: Mutex<Inner>,
-    pin: String,
-    token: String,
+    vault: Mutex<Vault>,
     port: u16,
     device: String,
     sink: Sink,
+    on_paired: OnPaired,
 }
 
 struct Inner {
@@ -71,14 +70,10 @@ struct Inner {
     duration: f64,
     volume: u8,
     muted: bool,
-    /// Pairing failures in a row (reset by a good PIN).
-    failures: u32,
-    blocked_until: Option<Instant>,
-    paired_with: Option<String>,
 }
 
 impl SharedState {
-    pub fn new(pin: String, token: String, port: u16, device: String, sink: Sink) -> Self {
+    pub fn new(vault: Vault, port: u16, device: String, sink: Sink, on_paired: OnPaired) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 track: Track::default(),
@@ -88,16 +83,30 @@ impl SharedState {
                 duration: 0.0,
                 volume: 100,
                 muted: false,
-                failures: 0,
-                blocked_until: None,
-                paired_with: None,
             }),
-            pin,
-            token,
+            vault: Mutex::new(vault),
             port,
             device,
             sink,
+            on_paired,
         }
+    }
+
+    fn vault(&self) -> MutexGuard<'_, Vault> {
+        self.vault.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Accepts one new phone and returns the PIN to show.
+    pub fn open_pairing(&self) -> String {
+        self.vault().open_pairing()
+    }
+
+    pub fn phones(&self) -> Vec<Phone> {
+        self.vault().phones()
+    }
+
+    pub fn forget_phones(&self) {
+        self.vault().forget_phones();
     }
 
     pub fn port(&self) -> u16 {
@@ -142,6 +151,7 @@ impl SharedState {
                 "album": i.track.album,
                 "art": i.track.art,
                 "videoId": i.track.video_id,
+                "site": i.track.site,
             },
             "playing": i.playing,
             "position": position,
@@ -154,101 +164,108 @@ impl SharedState {
         })
     }
 
+    /// What anyone on the network may know: enough to find this PC and start pairing.
     fn info_json(&self) -> Value {
+        let vault = self.vault();
         json!({
             "ok": true,
             "app": APP_NAME,
             "api": API,
             "version": env!("CARGO_PKG_VERSION"),
             "device": self.device,
+            "id": vault.pc_id,
+            "boot": vault.boot,
             "port": self.port,
-            "pairing": true,
         })
-    }
-
-    fn discovery_json(&self) -> String {
-        // Same shape as /api/info without `ok`; the phone parses a datagram, not a response.
-        json!({
-            "app": APP_NAME,
-            "api": API,
-            "version": env!("CARGO_PKG_VERSION"),
-            "device": self.device,
-            "port": self.port,
-            "pairing": true,
-        })
-        .to_string()
-    }
-
-    fn authorized(&self, req: &Request) -> bool {
-        req.header("x-pear-token").is_some_and(|t| token_eq(t, &self.token))
     }
 
     fn handle(&self, req: &Request) -> Response {
-        const ROUTES: [&str; 5] = ["/api/info", "/api/pair", "/api/state", "/api/command", "/api/ping"];
-        if !ROUTES.contains(&req.path.as_str()) {
-            return Response::json(404, json!({ "ok": false, "error": "not_found" }));
-        }
-        let method_ok = match req.path.as_str() {
-            "/api/pair" | "/api/command" => req.method == "POST",
-            _ => req.method == "GET",
+        let method = match req.path.as_str() {
+            "/api/info" => "GET",
+            "/api/pair/start" | "/api/pair/finish" | "/api/secure" => "POST",
+            _ => return Response::json(404, json!({ "ok": false, "error": "not_found" })),
         };
-        if !method_ok {
+        if req.method != method {
             return Response::method_not_allowed();
         }
         match req.path.as_str() {
-            // Open to the LAN: enough to validate an address and to pair.
             "/api/info" => Response::json(200, self.info_json()),
-            "/api/pair" => self.handle_pair(&req.body),
-            _ if !self.authorized(req) => {
-                Response::json(401, json!({ "ok": false, "error": "unauthorized" }))
-            }
-            "/api/state" => Response::json(200, self.state_json()),
-            "/api/command" => self.handle_command(&req.body),
-            _ => Response::json(200, json!({ "ok": true })),
+            "/api/pair/start" => self.pair_start(&req.body),
+            "/api/pair/finish" => self.pair_finish(&req.body),
+            _ => self.handle_secure(&req.body),
         }
     }
 
-    fn handle_pair(&self, body: &[u8]) -> Response {
+    fn pair_start(&self, body: &[u8]) -> Response {
         #[derive(serde::Deserialize)]
-        struct Pair {
-            pin: String,
+        struct Start {
+            pa: String,
             #[serde(default)]
             name: String,
         }
-        let Ok(pair) = serde_json::from_slice::<Pair>(body) else {
-            return Response::json(400, json!({ "ok": false, "error": "bad_request" }));
-        };
-        if pair.pin.len() != 6 || !pair.pin.bytes().all(|b| b.is_ascii_digit()) {
-            return Response::json(400, json!({ "ok": false, "error": "bad_request" }));
+        let Ok(start) = serde_json::from_slice::<Start>(body) else { return Response::bad_request() };
+        let Some(pa) = unhex(&start.pa) else { return Response::bad_request() };
+        match self.vault().pair_start(&start.name, &pa) {
+            Ok((session, pb)) => Response::json(200, json!({ "ok": true, "session": session, "pb": hex(&pb) })),
+            Err(e) => pair_error(e),
         }
+    }
 
-        let mut i = self.lock();
-        let now = Instant::now();
-        if let Some(until) = i.blocked_until {
-            if until > now {
-                return lockout_response((until - now).as_secs_f64().ceil() as u64);
+    fn pair_finish(&self, body: &[u8]) -> Response {
+        #[derive(serde::Deserialize)]
+        struct Finish {
+            session: String,
+            proof: String,
+        }
+        let Ok(finish) = serde_json::from_slice::<Finish>(body) else { return Response::bad_request() };
+        let Some(proof) = unhex(&finish.proof) else { return Response::bad_request() };
+        let result = self.vault().pair_finish(&finish.session, &proof);
+        match result {
+            Ok((phone, answer)) => {
+                let reply = json!({ "ok": true, "proof": hex(&answer), "phone": phone.id });
+                (self.on_paired)(phone);
+                Response::json(200, reply)
             }
-            i.blocked_until = None;
+            Err(e) => pair_error(e),
         }
-        if token_eq(&pair.pin, &self.pin) {
-            i.failures = 0;
-            if !pair.name.is_empty() {
-                i.paired_with = Some(pair.name);
-            }
-            return Response::json(200, json!({
-                "ok": true,
-                "token": self.token,
-                "device": self.device,
-                "api": API,
-            }));
+    }
+
+    /// The envelope around every request of a paired phone. The reply is encrypted too; only a
+    /// request that can't be opened gets a plain error.
+    fn handle_secure(&self, body: &[u8]) -> Response {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            phone: String,
+            n: u64,
+            data: String,
         }
-        i.failures += 1;
-        if i.failures >= PIN_ATTEMPTS {
-            i.failures = 0;
-            i.blocked_until = Some(now + PIN_LOCKOUT);
-            return lockout_response(PIN_LOCKOUT.as_secs());
+        let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else { return Response::bad_request() };
+        let Some(data) = unhex(&envelope.data) else { return Response::bad_request() };
+        let (opened, boot) = {
+            let mut vault = self.vault();
+            (vault.open(&envelope.phone, envelope.n, &data), vault.boot.clone())
+        };
+        let Some(plain) = opened else {
+            // `boot` lets a phone notice that Pear Lite was restarted and try again.
+            return Response::json(401, json!({ "ok": false, "error": "unauthorized", "boot": boot }));
+        };
+        let reply = self.handle_opened(&plain);
+        let inner = format!("{{\"status\":{},\"body\":{}}}", reply.status, reply.body);
+        match self.vault().seal(&envelope.phone, envelope.n, inner.as_bytes()) {
+            Some(sealed) => Response::json(200, json!({ "ok": true, "data": hex(&sealed) })),
+            None => Response::json(401, json!({ "ok": false, "error": "unauthorized", "boot": boot })),
         }
-        Response::json(401, json!({ "ok": false, "error": "invalid_pin" }))
+    }
+
+    /// A decrypted request: `{"get":"state"}`, `{"get":"ping"}` or a command.
+    fn handle_opened(&self, plain: &[u8]) -> Response {
+        let get = serde_json::from_slice::<Value>(plain).ok().and_then(|v| v["get"].as_str().map(str::to_owned));
+        match get.as_deref() {
+            Some("state") => Response::json(200, self.state_json()),
+            Some("ping") => Response::json(200, json!({ "ok": true })),
+            Some(_) => Response::json(404, json!({ "ok": false, "error": "not_found" })),
+            None => self.handle_command(plain),
+        }
     }
 
     fn handle_command(&self, body: &[u8]) -> Response {
@@ -260,6 +277,8 @@ impl SharedState {
             video_id: Option<String>,
             #[serde(default)]
             play: Option<bool>,
+            #[serde(default)]
+            site: Site,
         }
         let Ok(req) = serde_json::from_slice::<Req>(body) else {
             return Response::json(400, json!({ "ok": false, "error": "bad_command" }));
@@ -277,7 +296,7 @@ impl SharedState {
                 let Some(id) = req.video_id.filter(|id| {
                     !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                 }) else { return bad() };
-                Command::PlayVideo(id, arg.unwrap_or(0.0).clamp(0.0, MAX_SEEK), req.play.unwrap_or(true))
+                Command::PlayVideo(req.site, id, arg.unwrap_or(0.0).clamp(0.0, MAX_SEEK), req.play.unwrap_or(true))
             }
             "seek" => {
                 let Some(a) = arg else { return bad() };
@@ -303,11 +322,13 @@ impl SharedState {
     }
 }
 
-fn lockout_response(retry_after: u64) -> Response {
-    Response::json(
-        429,
-        json!({ "ok": false, "error": "too_many_attempts", "retry_after": retry_after }),
-    )
+fn pair_error(error: PairError) -> Response {
+    let (status, code) = match error {
+        PairError::Closed => (403, "pairing_closed"),
+        PairError::WrongPin => (401, "invalid_pin"),
+        PairError::Bad => (400, "bad_request"),
+    };
+    Response::json(status, json!({ "ok": false, "error": code }))
 }
 
 /// Current position in seconds: extrapolated to "now" while playing, clamped to the duration.
@@ -324,29 +345,13 @@ fn live_position(inner: &Inner) -> f64 {
     (position * 1000.0).round() / 1000.0
 }
 
-/// Constant-time comparison, so a bad token can't be guessed byte by byte from timings.
-fn token_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 // ------------------------------------------------------------------ HTTP plumbing
 
 struct Request {
     method: String,
     /// Path only: the query string (if any) is dropped.
     path: String,
-    headers: Vec<(String, String)>,
     body: Vec<u8>,
-}
-
-impl Request {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-    }
 }
 
 struct Response {
@@ -376,10 +381,10 @@ impl Response {
             200 => "OK",
             400 => "Bad Request",
             401 => "Unauthorized",
+            403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
             413 => "Payload Too Large",
-            429 => "Too Many Requests",
             _ => "Internal Server Error",
         };
         let mut out = format!(
@@ -452,7 +457,7 @@ fn parse_request(raw: &[u8]) -> Result<Request, ParseError> {
     if body.len() < length {
         return Err(ParseError::BadRequest);
     }
-    Ok(Request { method, path, headers, body: body[..length].to_vec() })
+    Ok(Request { method, path, body: body[..length].to_vec() })
 }
 
 /// Parses one raw HTTP request and produces the response. Kept free of sockets so it can be
@@ -511,9 +516,9 @@ fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
 
 // ------------------------------------------------------------------ discovery + server
 
-/// Answers a discovery datagram. `None` for anything that isn't the exact v1 request.
+/// Answers a discovery datagram. `None` for anything that isn't the exact request.
 fn discovery_response(state: &SharedState, payload: &[u8]) -> Option<String> {
-    (payload == DISCOVERY_REQUEST).then(|| state.discovery_json())
+    (payload == DISCOVERY_REQUEST).then(|| state.info_json().to_string())
 }
 
 /// Windows computer name, shown by the phone's discovery list.
@@ -598,147 +603,156 @@ fn spawn_discovery(state: Arc<SharedState>, stop: Arc<AtomicBool>) -> io::Result
 mod tests {
     use super::*;
 
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const DEVICE: &str = "TEST-PC";
+    use crate::secure::phone;
+    use std::sync::atomic::AtomicU64;
 
-    fn state_with(commands: Arc<Mutex<Vec<Command>>>) -> SharedState {
-        SharedState::new(
-            "123456".into(),
-            TOKEN.into(),
-            8765,
-            DEVICE.into(),
-            Box::new(move |cmd| commands.lock().unwrap().push(cmd)),
-        )
-    }
+    const DEVICE: &str = "TEST-PC";
 
     fn state() -> (SharedState, Arc<Mutex<Vec<Command>>>) {
         let commands = Arc::new(Mutex::new(Vec::new()));
-        (state_with(commands.clone()), commands)
+        let sink = commands.clone();
+        let state = SharedState::new(
+            Vault::new("pc".into(), Vec::new()),
+            8765,
+            DEVICE.into(),
+            Box::new(move |cmd| sink.lock().unwrap().push(cmd)),
+            Box::new(|_| {}),
+        );
+        (state, commands)
     }
 
-    fn request(method: &str, path: &str, token: Option<&str>, body: &str) -> Vec<u8> {
-        let mut raw = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
-        if let Some(token) = token {
-            raw.push_str(&format!("X-Pear-Token: {token}\r\n"));
+    fn request(method: &str, path: &str, body: &str) -> Vec<u8> {
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    fn call(state: &SharedState, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let res = handle_bytes(state, &request(method, path, body));
+        (res.status, serde_json::from_str(&res.body).unwrap_or(Value::Null))
+    }
+
+    /// Pairs the way a phone does, over the public endpoints.
+    fn pair_with(state: &SharedState, pin: &str) -> Result<phone::Client, (u16, Value)> {
+        let (_, info) = call(state, "GET", "/api/info", "");
+        let attempt = phone::begin(pin, info["id"].as_str().unwrap());
+        let (status, started) =
+            call(state, "POST", "/api/pair/start", &json!({ "name": "Pixel 9", "pa": hex(&attempt.pa) }).to_string());
+        if status != 200 {
+            return Err((status, started));
         }
-        raw.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-        raw.push_str(body);
-        raw.into_bytes()
+        let (proof, expected, key) = attempt.finish(&unhex(started["pb"].as_str().unwrap()).unwrap());
+        let (status, done) = call(
+            state,
+            "POST",
+            "/api/pair/finish",
+            &json!({ "session": started["session"], "proof": hex(&proof) }).to_string(),
+        );
+        if status != 200 {
+            return Err((status, done));
+        }
+        assert_eq!(done["proof"], hex(&expected));
+        Ok(phone::Client { id: done["phone"].as_str().unwrap().into(), key, boot: info["boot"].as_str().unwrap().into() })
     }
 
-    fn call(state: &SharedState, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, Value) {
-        let res = handle_bytes(state, &request(method, path, token, body));
-        let json = serde_json::from_str(&res.body).unwrap_or(Value::Null);
-        (res.status, json)
+    fn pair(state: &SharedState) -> phone::Client {
+        let pin = state.open_pairing();
+        pair_with(state, &pin).unwrap()
     }
 
-    fn get(state: &SharedState, path: &str, token: Option<&str>) -> (u16, Value) {
-        call(state, "GET", path, token, "")
+    fn envelope(client: &phone::Client, n: u64, plain: &str) -> String {
+        json!({ "phone": client.id, "n": n, "data": hex(&client.seal(n, plain)) }).to_string()
     }
 
-    fn post(state: &SharedState, path: &str, token: Option<&str>, body: &str) -> (u16, Value) {
-        call(state, "POST", path, token, body)
+    /// Sends an encrypted request and opens the reply.
+    fn secure(state: &SharedState, client: &phone::Client, plain: &str) -> (u16, Value) {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let (status, reply) = call(state, "POST", "/api/secure", &envelope(client, n, plain));
+        assert_eq!(status, 200, "{reply}");
+        let opened = client.open(n, &unhex(reply["data"].as_str().unwrap()).unwrap()).unwrap();
+        let inner: Value = serde_json::from_slice(&opened).unwrap();
+        (inner["status"].as_u64().unwrap() as u16, inner["body"].clone())
     }
 
     #[test]
     fn info_is_open_and_matches_protocol() {
         let (state, _) = state();
-        let (status, body) = get(&state, "/api/info", None);
+        let client = pair(&state);
+        let (status, body) = call(&state, "GET", "/api/info", "");
         assert_eq!(status, 200);
-        assert_eq!(body["ok"], true);
         assert_eq!(body["app"], APP_NAME);
-        assert_eq!(body["api"], 1);
+        assert_eq!(body["api"], 2);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["device"], DEVICE);
+        assert_eq!(body["id"], "pc");
         assert_eq!(body["port"], 8765);
-        assert_eq!(body["pairing"], true);
-        assert!(body.get("token").is_none(), "info must not leak the token");
+        assert!(!body.to_string().contains(&client.key), "info must not leak keys");
     }
 
     #[test]
-    fn pairing_checks_the_pin() {
+    fn pairing_is_only_open_while_a_pin_is_shown() {
         let (state, _) = state();
-        let (status, body) = post(&state, "/api/pair", None, r#"{"pin":"000000","name":"Pixel 9"}"#);
-        assert_eq!(status, 401);
-        assert_eq!(body["error"], "invalid_pin");
-
-        // Not 6 digits / not a string / malformed body are plain bad requests, not auth failures.
-        for bad in ["", "{", r#"{"pin":"12345"}"#, r#"{"pin":123456}"#, r#"{"pin":"12345a"}"#] {
-            let (status, body) = post(&state, "/api/pair", None, bad);
-            assert_eq!(status, 400, "body {bad:?}");
-            assert_eq!(body["error"], "bad_request", "body {bad:?}");
+        let (status, body) = pair_with(&state, "000000").err().unwrap();
+        assert_eq!((status, body["error"].as_str()), (403, Some("pairing_closed")));
+        let pin = state.open_pairing();
+        let wrong = if pin == "000000" { "000001" } else { "000000" };
+        let (status, body) = pair_with(&state, wrong).err().unwrap();
+        assert_eq!((status, body["error"].as_str()), (401, Some("invalid_pin")));
+        assert!(pair_with(&state, &pin).is_ok());
+        assert_eq!(pair_with(&state, &pin).err().unwrap().0, 403, "a PIN works once");
+        assert_eq!(state.phones().len(), 1);
+        for bad in ["", "{", r#"{"pa":5}"#, r#"{"pa":"xyz"}"#, r#"{"pa":"é"}"#] {
+            state.open_pairing();
+            assert_eq!(call(&state, "POST", "/api/pair/start", bad).0, 400, "{bad:?}");
         }
-
-        let (status, body) = post(&state, "/api/pair", None, r#"{"pin":"123456","name":"Pixel 9"}"#);
-        assert_eq!(status, 200);
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["token"], TOKEN);
-        assert_eq!(body["device"], DEVICE);
-        assert_eq!(body["api"], 1);
-        assert_eq!(body["token"].as_str().unwrap().len(), 64);
     }
 
     #[test]
-    fn pairing_locks_out_after_five_wrong_pins() {
-        let (state, _) = state();
-        let wrong = r#"{"pin":"000000"}"#;
-        for attempt in 1..=4 {
-            let (status, _) = post(&state, "/api/pair", None, wrong);
-            assert_eq!(status, 401, "attempt {attempt}");
+    fn only_paired_phones_get_in() {
+        let (state, commands) = state();
+        let client = pair(&state);
+        assert_eq!(secure(&state, &client, r#"{"get":"ping"}"#), (200, json!({ "ok": true })));
+        assert_eq!(secure(&state, &client, r#"{"get":"secrets"}"#).0, 404);
+
+        let next = envelope(&client, 5_000_000, r#"{"cmd":"next"}"#);
+        assert_eq!(call(&state, "POST", "/api/secure", &next).0, 200);
+        let (status, body) = call(&state, "POST", "/api/secure", &next);
+        assert_eq!(status, 401, "a recorded request must not work again");
+        assert_eq!(body["boot"], client.boot);
+        assert_eq!(commands.lock().unwrap().len(), 1);
+
+        let stranger = phone::Client { id: client.id.clone(), key: "00".repeat(32), boot: client.boot.clone() };
+        assert_eq!(call(&state, "POST", "/api/secure", &envelope(&stranger, 6_000_000, r#"{"cmd":"next"}"#)).0, 401);
+        for bad in ["", "{}", r#"{"phone":"x","n":1,"data":"zz"}"#, r#"{"phone":"x","n":-1,"data":""}"#] {
+            assert_eq!(call(&state, "POST", "/api/secure", bad).0, 400, "{bad:?}");
         }
-        // The fifth failure starts the lockout and is reported as such.
-        let (status, body) = post(&state, "/api/pair", None, wrong);
-        assert_eq!(status, 429);
-        assert_eq!(body["error"], "too_many_attempts");
-        assert_eq!(body["retry_after"], 30);
-        // Locked out even with the right PIN.
-        let (status, body) = post(&state, "/api/pair", None, r#"{"pin":"123456"}"#);
-        assert_eq!(status, 429);
-        assert!(body["retry_after"].as_u64().unwrap() <= 30);
+        state.forget_phones();
+        assert_eq!(call(&state, "POST", "/api/secure", &envelope(&client, 7_000_000, r#"{"cmd":"next"}"#)).0, 401);
+        assert_eq!(commands.lock().unwrap().len(), 1);
     }
 
     #[test]
-    fn pairing_resets_the_failure_count() {
+    fn the_old_unencrypted_api_is_gone() {
         let (state, _) = state();
-        let wrong = r#"{"pin":"000000"}"#;
-        for _ in 0..4 {
-            assert_eq!(post(&state, "/api/pair", None, wrong).0, 401);
-        }
-        assert_eq!(post(&state, "/api/pair", None, r#"{"pin":"123456"}"#).0, 200);
-        // The counter starts over, so one more miss is still an ordinary 401.
-        assert_eq!(post(&state, "/api/pair", None, wrong).0, 401);
-    }
-
-    #[test]
-    fn token_is_required() {
-        let (state, _) = state();
-        for path in ["/api/state", "/api/command", "/api/ping"] {
-            let method = if path == "/api/command" { "POST" } else { "GET" };
-            let body = if method == "POST" { r#"{"cmd":"toggle"}"# } else { "" };
-            let (status, json) = call(&state, method, path, None, body);
-            assert_eq!(status, 401, "{path}");
-            assert_eq!(json["error"], "unauthorized", "{path}");
-            let (status, _) = call(&state, method, path, Some("deadbeef"), body);
-            assert_eq!(status, 401, "{path} with a wrong token");
-            let (status, json) = call(&state, method, path, Some(TOKEN), body);
-            assert_eq!(status, 200, "{path} with the token");
-            assert_eq!(json["ok"], true, "{path}");
+        for (method, path) in [("POST", "/api/pair"), ("GET", "/api/state"), ("POST", "/api/command"), ("GET", "/api/ping")] {
+            assert_eq!(call(&state, method, path, "{}").0, 404, "{path}");
         }
     }
 
     #[test]
     fn state_reports_track_playback_and_volume() {
         let (state, _) = state();
+        let client = pair(&state);
         state.set_track(Track {
             title: "Song".into(),
             artist: "Artist".into(),
             album: "Album".into(),
             art: "https://lh3.googleusercontent.com/art".into(),
             video_id: "song_id".into(),
+            site: Site::Youtube,
         });
         state.set_playback(true, 41.0, 210.0);
         state.set_volume(55.4, true);
-        let (status, body) = get(&state, "/api/state", Some(TOKEN));
+        let (status, body) = secure(&state, &client, r#"{"get":"state"}"#);
         assert_eq!(status, 200);
         assert_eq!(body["ok"], true);
         assert_eq!(body["hasTrack"], true);
@@ -747,6 +761,7 @@ mod tests {
         assert_eq!(body["track"]["album"], "Album");
         assert_eq!(body["track"]["art"], "https://lh3.googleusercontent.com/art");
         assert_eq!(body["track"]["videoId"], "song_id");
+        assert_eq!(body["track"]["site"], "youtube");
         assert_eq!(body["playing"], true);
         let position = body["position"].as_f64().unwrap();
         assert!((41.0..42.0).contains(&position), "position extrapolated, got {position}");
@@ -755,13 +770,14 @@ mod tests {
         assert_eq!(body["muted"], true);
         assert_eq!(body["device"], DEVICE);
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(body["api"], 1);
+        assert_eq!(body["api"], 2);
     }
 
     #[test]
     fn state_without_a_track_is_empty_and_position_is_clamped() {
         let (state, _) = state();
-        let (_, body) = get(&state, "/api/state", Some(TOKEN));
+        let client = pair(&state);
+        let (_, body) = secure(&state, &client, r#"{"get":"state"}"#);
         assert_eq!(body["hasTrack"], false);
         assert_eq!(body["track"]["title"], "");
         assert_eq!(body["track"]["art"], "");
@@ -770,19 +786,19 @@ mod tests {
 
         // Paused: the reported position is used verbatim.
         state.set_playback(false, 42.5, 0.0);
-        let (_, body) = get(&state, "/api/state", Some(TOKEN));
+        let (_, body) = secure(&state, &client, r#"{"get":"state"}"#);
         assert_eq!(body["position"], 42.5);
         assert_eq!(body["duration"], 0.0);
 
         // Playing past the end: clamped to the duration instead of running away.
         state.set_playback(true, 250.0, 200.0);
-        let (_, body) = get(&state, "/api/state", Some(TOKEN));
+        let (_, body) = secure(&state, &client, r#"{"get":"state"}"#);
         assert_eq!(body["position"], 200.0);
     }
 
     #[test]
     fn commands_are_parsed_and_forwarded() {
-        let cases: [(&str, Command); 16] = [
+        let cases: [(&str, Command); 17] = [
             (r#"{"cmd":"play"}"#, Command::Play),
             (r#"{"cmd":"pause"}"#, Command::Pause),
             (r#"{"cmd":"toggle"}"#, Command::Toggle),
@@ -797,12 +813,14 @@ mod tests {
             (r#"{"cmd":"volume","arg":130}"#, Command::Volume(100)),
             (r#"{"cmd":"volume","arg":-5}"#, Command::Volume(0)),
             (r#"{"cmd":"show"}"#, Command::Show),
-            (r#"{"cmd":"play_video","videoId":"dQw4w9WgXcQ"}"#, Command::PlayVideo("dQw4w9WgXcQ".into(), 0.0, true)),
-            (r#"{"cmd":"play_video","videoId":"a-b_c","arg":83.5,"play":false}"#, Command::PlayVideo("a-b_c".into(), 83.5, false)),
+            (r#"{"cmd":"play_video","videoId":"dQw4w9WgXcQ"}"#, Command::PlayVideo(Site::Music, "dQw4w9WgXcQ".into(), 0.0, true)),
+            (r#"{"cmd":"play_video","videoId":"abc","site":"youtube"}"#, Command::PlayVideo(Site::Youtube, "abc".into(), 0.0, true)),
+            (r#"{"cmd":"play_video","videoId":"a-b_c","arg":83.5,"play":false}"#, Command::PlayVideo(Site::Music, "a-b_c".into(), 83.5, false)),
         ];
         let (state, commands) = state();
+        let client = pair(&state);
         for (body, expected) in cases {
-            let (status, json) = post(&state, "/api/command", Some(TOKEN), body);
+            let (status, json) = secure(&state, &client, body);
             assert_eq!(status, 200, "{body}");
             assert_eq!(json["ok"], true, "{body}");
             let expected_name = body.split('"').nth(3).unwrap();
@@ -815,13 +833,14 @@ mod tests {
     #[test]
     fn mute_toggle_and_absolute() {
         let (state, commands) = state();
+        let client = pair(&state);
         for (body, expected) in [
             (r#"{"cmd":"mute"}"#, Command::Mute(None)),
             (r#"{"cmd":"mute","arg":null}"#, Command::Mute(None)),
             (r#"{"cmd":"mute","arg":1}"#, Command::Mute(Some(true))),
             (r#"{"cmd":"mute","arg":0}"#, Command::Mute(Some(false))),
         ] {
-            assert_eq!(post(&state, "/api/command", Some(TOKEN), body).0, 200, "{body}");
+            assert_eq!(secure(&state, &client, body).0, 200, "{body}");
             assert_eq!(commands.lock().unwrap().pop(), Some(expected), "{body}");
         }
     }
@@ -829,6 +848,7 @@ mod tests {
     #[test]
     fn bad_commands_are_rejected_and_never_forwarded() {
         let (state, commands) = state();
+        let client = pair(&state);
         for body in [
             "",
             "{",
@@ -841,9 +861,10 @@ mod tests {
             r#"{"cmd":"mute","arg":"yes"}"#,
             r#"{"cmd":"play_video"}"#,
             r#"{"cmd":"play_video","videoId":""}"#,
+            r#"{"cmd":"play_video","videoId":"abc","site":"evil.com"}"#,
             r#"{"cmd":"play_video","videoId":"x';alert(1)//"}"#,
         ] {
-            let (status, json) = post(&state, "/api/command", Some(TOKEN), body);
+            let (status, json) = secure(&state, &client, body);
             assert_eq!(status, 400, "{body}");
             assert_eq!(json["error"], "bad_command", "{body}");
         }
@@ -857,22 +878,21 @@ mod tests {
         assert_eq!(handle_bytes(&state, &raw).status, 400);
 
         // Unknown path and unsupported methods.
-        assert_eq!(get(&state, "/api/nope", Some(TOKEN)).0, 404);
-        assert_eq!(post(&state, "/api/ping", Some(TOKEN), "").0, 405);
-        assert_eq!(get(&state, "/api/command", Some(TOKEN)).0, 405);
-        assert_eq!(post(&state, "/api/state", Some(TOKEN), "").0, 405);
-        assert_eq!(post(&state, "/api/info", Some(TOKEN), "").0, 405);
+        assert_eq!(call(&state, "GET", "/api/nope", "").0, 404);
+        assert_eq!(call(&state, "GET", "/api/secure", "").0, 405);
+        assert_eq!(call(&state, "GET", "/api/pair/start", "").0, 405);
+        assert_eq!(call(&state, "POST", "/api/info", "").0, 405);
 
         // Body shorter than Content-Length.
-        let raw = b"POST /api/pair HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{\"pin\":\"1\"}";
+        let raw = b"POST /api/pair/start HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{\"pin\":\"1\"}";
         assert_eq!(handle_bytes(&state, raw).status, 400);
 
         // Absurd Content-Length.
-        let raw = format!("POST /api/pair HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+        let raw = format!("POST /api/pair/start HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
         assert_eq!(handle_bytes(&state, raw.as_bytes()).status, 413);
 
         // Missing Content-Length means an empty body.
-        let raw = b"POST /api/pair HTTP/1.1\r\nHost: x\r\n\r\n";
+        let raw = b"POST /api/pair/start HTTP/1.1\r\nHost: x\r\n\r\n";
         assert_eq!(handle_bytes(&state, raw).status, 400);
 
         // Unsupported HTTP version and relative request target.
@@ -884,9 +904,10 @@ mod tests {
     #[test]
     fn a_request_split_across_packets_is_accepted() {
         let (state, commands) = state();
+        let client = pair(&state);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.set_nonblocking(true).unwrap(); // as in Server::start
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut connection = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -896,33 +917,32 @@ mod tests {
         };
         let server = thread::spawn(move || serve_connection(stream, Arc::new(state)));
 
-        let raw = request("POST", "/api/command", Some(TOKEN), r#"{"cmd":"next"}"#);
+        let raw = request("POST", "/api/secure", &envelope(&client, 1, r#"{"cmd":"next"}"#));
         let (head, body) = raw.split_at(find_headers_end(&raw).unwrap() + 4);
         for part in [head, body] {
             thread::sleep(Duration::from_millis(100));
-            client.write_all(part).unwrap();
+            connection.write_all(part).unwrap();
         }
         let mut reply = String::new();
-        client.read_to_string(&mut reply).unwrap();
+        connection.read_to_string(&mut reply).unwrap();
         server.join().unwrap();
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert_eq!(commands.lock().unwrap().pop(), Some(Command::Next));
     }
 
     #[test]
-    fn discovery_answers_only_the_v1_payload() {
+    fn discovery_answers_only_its_own_payload() {
         let (state, _) = state();
-        let payload = discovery_response(&state, DISCOVERY_REQUEST).expect("v1 payload answered");
+        let payload = discovery_response(&state, DISCOVERY_REQUEST).expect("answered");
         let json: Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(json["app"], APP_NAME);
-        assert_eq!(json["api"], 1);
+        assert_eq!(json["api"], 2);
         assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(json["device"], DEVICE);
         assert_eq!(json["port"], 8765);
-        assert_eq!(json["pairing"], true);
-        assert!(json.get("ok").is_none());
-        assert!(discovery_response(&state, b"PEARLITE_DISCOVER/2").is_none());
-        assert!(discovery_response(&state, b"PEARLITE_DISCOVER/1\n").is_none());
+        assert_eq!(json["id"], "pc");
+        assert!(discovery_response(&state, b"PEARLITE_DISCOVER/1").is_none());
+        assert!(discovery_response(&state, b"PEARLITE_DISCOVER/2\n").is_none());
         assert!(discovery_response(&state, b"").is_none());
     }
 
@@ -931,11 +951,23 @@ mod tests {
         assert!(!device_name().trim().is_empty());
     }
 
+    /// A real server for testing phone code against: `cargo test -- --ignored interop_server`.
+    /// PINs are printed; it stops after 60 seconds.
     #[test]
-    fn token_comparison() {
-        assert!(token_eq(TOKEN, TOKEN));
-        assert!(!token_eq(TOKEN, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"));
-        assert!(!token_eq(TOKEN, &TOKEN.to_uppercase()));
-        assert!(!token_eq("", TOKEN));
+    #[ignore]
+    fn interop_server() {
+        let port = 18765;
+        let state = Arc::new(SharedState::new(
+            Vault::new("ab".repeat(16), Vec::new()),
+            port,
+            DEVICE.into(),
+            Box::new(|cmd| println!("command {cmd:?}")),
+            Box::new(|phone| println!("paired {}", phone.name)),
+        ));
+        let _server = Server::start(state.clone()).unwrap();
+        for _ in 0..30 {
+            println!("pin {}", state.open_pairing());
+            thread::sleep(Duration::from_secs(2));
+        }
     }
 }

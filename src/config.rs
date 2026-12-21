@@ -1,6 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 
 pub const HOME_URL: &str = "https://music.youtube.com/";
@@ -37,10 +35,10 @@ pub struct Config {
     pub remote_enabled: bool,
     /// HTTP port for the phone remote; applies on restart.
     pub remote_port: u16,
-    /// 6-digit PIN the phone asks for when pairing. Generated on first run.
-    pub remote_pin: String,
-    /// 64 lowercase hex chars handed out by `/api/pair`. Generated on first run.
-    pub remote_token: String,
+    /// Identifies this PC to paired phones when its address changes. Not secret.
+    pub remote_id: String,
+    /// Paired phone apps and their keys.
+    pub remote_phones: Vec<crate::secure::Phone>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -77,9 +75,9 @@ impl Default for Config {
             mini_position: None,
             remote_enabled: true,
             remote_port: DEFAULT_REMOTE_PORT,
-            // Generated and persisted by `ensure_remote_credentials` on first run.
-            remote_pin: String::new(),
-            remote_token: String::new(),
+            // Generated and persisted by `ensure_remote_id` on first run.
+            remote_id: String::new(),
+            remote_phones: Vec::new(),
         }
     }
 }
@@ -136,63 +134,25 @@ impl Config {
         }
     }
 
-    /// Fills in the phone-remote PIN/token on first run and repairs missing or invalid ones
-    /// (a hand-edited config, an older app version). Returns true when the config changed and
-    /// should be saved once.
-    pub fn ensure_remote_credentials(&mut self) -> bool {
+    /// Fills in the PC's ID on first run and repairs an invalid ID or port (a hand-edited
+    /// config). Returns true when the config changed and should be saved once.
+    pub fn ensure_remote_id(&mut self) -> bool {
         let mut changed = false;
         if self.remote_port == 0 {
             self.remote_port = DEFAULT_REMOTE_PORT;
             changed = true;
         }
-        if !valid_pin(&self.remote_pin) {
-            self.remote_pin = random_pin();
-            changed = true;
-        }
-        if !valid_token(&self.remote_token) {
-            self.remote_token = random_hex(32);
+        if !valid_id(&self.remote_id) {
+            self.remote_id = crate::secure::random_id();
             changed = true;
         }
         changed
     }
 }
 
-/// The pairing PIN is exactly six ASCII digits.
-pub fn valid_pin(pin: &str) -> bool {
-    pin.len() == 6 && pin.bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Tokens are exactly 64 lowercase hex characters (32 random bytes).
-pub fn valid_token(token: &str) -> bool {
-    token.len() == 64 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn random_pin() -> String {
-    // 4 random bytes form a u32; reducing mod 10^6 is uniform enough for a 20-bit PIN.
-    let value = u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1_000_000;
-    format!("{value:06}")
-}
-
-/// `bytes` cryptographically-seeded random bytes as lowercase hex. The seed material comes
-/// from the OS randomness std uses to key hash maps (`RandomState`), so no extra crate and no
-/// Win32 crypto API is needed.
-fn random_hex(bytes: usize) -> String {
-    let mut out = String::with_capacity(bytes * 2);
-    let mut counter: u64 = 0;
-    while out.len() < bytes * 2 {
-        counter = counter.wrapping_add(1);
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(counter);
-        hasher.write_u64(std::process::id().into());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        hasher.write_u128(nanos);
-        out.push_str(&format!("{:016x}", hasher.finish()));
-    }
-    out.truncate(bytes * 2);
-    out
+/// IDs are exactly 32 lowercase hex characters.
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]
@@ -200,47 +160,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pin_and_token_shapes() {
-        assert!(valid_pin("123456"));
-        assert!(valid_pin("000000"));
-        assert!(!valid_pin("12345"));
-        assert!(!valid_pin("1234567"));
-        assert!(!valid_pin("12345a"));
-        assert!(!valid_pin(""));
-        assert!(valid_token(&"a".repeat(64)));
-        assert!(valid_token(&"0123456789abcdef".repeat(4)));
-        assert!(!valid_token(&"a".repeat(63)));
-        assert!(!valid_token(&"A".repeat(64)));
-        assert!(!valid_token(&"g".repeat(64)));
-    }
-
-    #[test]
-    fn first_run_credentials_are_generated_once() {
+    fn the_id_is_generated_once_and_repaired() {
         let mut cfg = Config::default();
-        assert!(cfg.ensure_remote_credentials());
-        assert!(valid_pin(&cfg.remote_pin));
-        assert!(valid_token(&cfg.remote_token));
-        let (pin, token) = (cfg.remote_pin.clone(), cfg.remote_token.clone());
-        // Second pass is a no-op: the token survives restarts.
-        assert!(!cfg.ensure_remote_credentials());
-        assert_eq!((cfg.remote_pin, cfg.remote_token), (pin, token));
-    }
+        assert!(cfg.ensure_remote_id());
+        assert!(valid_id(&cfg.remote_id));
+        let id = cfg.remote_id.clone();
+        // Second pass is a no-op: the ID survives restarts.
+        assert!(!cfg.ensure_remote_id());
+        assert_eq!(cfg.remote_id, id);
 
-    #[test]
-    fn invalid_credentials_are_repaired() {
-        let mut cfg = Config::default();
         cfg.remote_port = 0;
-        cfg.remote_pin = "12".into();
-        cfg.remote_token = "not-a-token".into();
-        assert!(cfg.ensure_remote_credentials());
+        cfg.remote_id = "not-an-id".into();
+        assert!(cfg.ensure_remote_id());
         assert_eq!(cfg.remote_port, DEFAULT_REMOTE_PORT);
-        assert!(valid_pin(&cfg.remote_pin));
-        assert!(valid_token(&cfg.remote_token));
+        assert!(valid_id(&cfg.remote_id));
     }
 
     #[test]
-    fn random_values_do_not_repeat() {
-        assert_ne!(random_pin(), random_pin());
-        assert_ne!(random_hex(32), random_hex(32));
+    fn configs_from_before_encryption_still_load() {
+        let cfg: Config = serde_json::from_str(r#"{"remote_pin":"123456","remote_token":"ab","ad_block":false}"#).unwrap();
+        assert!(!cfg.ad_block);
+        assert!(cfg.remote_phones.is_empty());
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("remote_token"));
     }
 }

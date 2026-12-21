@@ -1,215 +1,136 @@
-# Pear Lite Phone Remote — protocol v1
+# Pear Lite Phone Remote — protocol v2
 
-The Windows app and the Android app talk over the local network. This document is the
-contract between them. **Change both sides and this document together.** Additions must be
-optional, so that either side ignores fields it doesn't know.
+How the Windows app and phone apps talk over the local network. **Change both sides and this document together.**
+Additions must be optional, so that either side ignores fields it doesn't know.
 
-Defaults:
+The desktop side is `src/remote.rs` (server) and `src/secure.rs` (pairing and encryption). The phone side is
+`android/src/com/pearlite/remote/SecureLink.java`.
 
 | Thing | Value |
 |---|---|
 | HTTP port | `8765` (config `remote_port`, applies on restart) |
 | UDP discovery port | `8766` (fixed) |
-| Transport | HTTP/1.1, `Connection: close`, JSON UTF-8 bodies |
-| Auth header | `X-Pear-Token: <token>` |
-| API version | `1` |
+| Transport | HTTP/1.1, `Connection: close`, JSON bodies up to 64 KiB, IPv4 |
+| Binary values | lowercase hex |
 
-Discovery and pairing are open to the LAN. Everything else requires the token that pairing
-returns. The token is stored by the desktop app in `%APPDATA%\PearLite\config.json`
-(`remote_token`) and by the phone in its private SharedPreferences.
+Version 1 sent the PIN and an access token unencrypted. It was never released and is no longer supported.
 
-## 1. Discovery (UDP broadcast)
+## 1. What is protected
 
-Phone broadcasts this exact ASCII payload (19 bytes, no newline) to
-`255.255.255.255:8766` and to each Wi-Fi interface's broadcast address:
+- The PIN never crosses the network. Someone listening or relaying traffic can't test guesses against what they see.
+- Everything a paired phone sends and receives is encrypted. Changed or repeated requests are refused.
+- A phone notices when something other than the paired PC answers.
+- Not hidden: anyone on the network can see that Pear Lite runs, and the PC's name, ID and version. They can also use up
+  the tries of a PIN that is being shown; opening a new one fixes that.
 
-```
-PEARLITE_DISCOVER/1
-```
+## 2. Finding the PC
 
-Every Pear Lite instance with the remote enabled answers **once** to the packet's source
-address/port with one JSON datagram:
-
-```json
-{"app":"Pear Lite","api":1,"version":"0.2.0","device":"MY-PC","port":8765,"pairing":true}
-```
-
-- `device`: Windows computer name (`COMPUTERNAME`), UTF-8, may contain spaces.
-- `port`: the HTTP port to use.
-- `pairing`: always `true` in v1 (a PIN is always required the first time).
-
-The phone derives the PC's IPv4 address from the UDP packet source (not from any field).
-Discovery is best-effort: the app must also offer a manual `IP[:port]` entry and remember the
-last successful address.
-
-## 2. HTTP API
-
-Base URL: `http://<ip>:<port>`. All responses are JSON with the appropriate status code.
-Errors keep a machine-readable `error` string.
-
-### `GET /api/info` — no auth
-
-`200 OK`
+The phone sends `PEARLITE_DISCOVER/2` (19 bytes of ASCII, no newline) to UDP port 8766, as a broadcast or to single
+addresses. Single addresses also work while a VPN on the phone blocks broadcasts. Pear Lite answers once with the same
+JSON as `GET /api/info`:
 
 ```json
-{"ok":true,"app":"Pear Lite","api":1,"version":"0.2.0","device":"MY-PC","port":8765,"pairing":true}
+{"ok":true,"app":"Pear Lite","api":2,"version":"0.2.0","device":"MY-PC","id":"<32 hex>","boot":"<32 hex>","port":8765}
 ```
 
-Used to validate a manually entered address before asking for the PIN.
+`id` stays the same for a PC, so a paired PC can be found at a new address. `boot` is new each time Pear Lite starts and
+is part of the encryption keys. None of this is verified, but a fake answer is useless without the shared key.
 
-### `POST /api/pair` — no auth
+## 3. Pairing
 
-Request:
+**Phone remote…** in the tray menu, or `PearLite.exe --phone-remote`, shows a new 6-digit PIN. It works for one phone, for
+10 minutes and 5 tries. Without a PIN on screen, pairing is closed.
 
-```json
-{"pin":"123456","name":"Pixel 9"}
-```
+Pairing is [SPAKE2 (RFC 9382)](https://www.rfc-editor.org/rfc/rfc9382) with P-256, SHA-256, HKDF and HMAC. The phone is A
+with identity `phone`; the PC is B with its `id` as identity. The password is
+`w = HKDF-SHA256(salt "PearLite pairing v2", secret PIN, info id, 32 bytes) mod n`.
 
-Success `200`:
+1. `POST /api/pair/start` with `{"name":"Pixel 9 (My app)","pa":"<uncompressed point>"}` returns
+   `{"ok":true,"session":"…","pb":"…"}`. This uses up a try.
+2. `POST /api/pair/finish` with `{"session":"…","proof":"<A's confirmation>"}` returns
+   `{"ok":true,"proof":"<B's confirmation>","phone":"<32 hex>"}`.
 
-```json
-{"ok":true,"token":"<64 lowercase hex chars>","device":"MY-PC","api":1}
-```
-
-The token is persistent for that PC (it survives restarts). The phone stores it and sends it
-on every later request. `name` is the phone name and may be ignored by the desktop.
-
-Errors:
-
-| Status | Body | Meaning |
-|---|---|---|
-| 401 | `{"ok":false,"error":"invalid_pin"}` | wrong PIN |
-| 429 | `{"ok":false,"error":"too_many_attempts","retry_after":30}` | 5 wrong PINs in a row; wait `retry_after` seconds |
-| 400 | `{"ok":false,"error":"bad_request"}` | malformed JSON / PIN not 6 digits |
-
-### `GET /api/state` — token required
-
-`200 OK`
-
-```json
-{
-  "ok": true,
-  "hasTrack": true,
-  "track": {"title":"Song", "artist":"Artist", "album":"Album", "art":"https://lh3.googleusercontent.com/...", "videoId":"dQw4w9WgXcQ"},
-  "playing": true,
-  "position": 42.5,
-  "duration": 210.0,
-  "volume": 80,
-  "muted": false,
-  "device": "MY-PC",
-  "version": "0.2.0",
-  "api": 1
-}
-```
-
-- `hasTrack` is `false` when YouTube Music has no metadata; `track` then has empty strings and
-  `title` is `""`. The phone shows its "Nothing playing" state.
-- `position` is the **current** playback position in seconds, already extrapolated by the
-  desktop to the moment of the request. The phone may keep ticking locally between polls by
-  adding elapsed real time while `playing` is true (clamp to `duration` when non-zero).
-- `duration` is seconds, `0` when unknown.
-- `volume` is an integer `0..100`, `muted` a boolean. This is the YouTube Music player volume
-  (not the Windows system mixer).
-- `art` is always `https://` or empty. It may be a Google image CDN URL; the phone may load it
-  directly (INTERNET permission, redirects allowed) or render its placeholder if empty.
-
-- `videoId` is the YouTube video ID of the current song, or `""` when the page address has none.
-  The phone uses it to open the same song when moving playback from the PC to the phone. Treat a
-  missing field as `""`.
-
-Errors: `401 {"ok":false,"error":"unauthorized"}`.
-
-### `POST /api/command` — token required
-
-Request:
-
-```json
-{"cmd":"toggle","arg":0}
-```
-
-`arg` is a number. `seek` and `volume` require it; the other commands ignore it or have a default.
-`play_video` takes two more fields, described below. Success `200`:
-
-```json
-{"ok":true,"cmd":"toggle"}
-```
-
-Unknown/malformed command: `400 {"ok":false,"error":"bad_command"}`.
-
-| `cmd` | `arg` | Effect |
-|---|---|---|
-| `play` | — | play |
-| `pause` | — | pause |
-| `toggle` | — | play/pause toggle |
-| `next` | — | next track |
-| `prev` | — | previous track |
-| `seek` | seconds | jump to absolute position (clamped `>= 0`) |
-| `back` | seconds (default 10) | seek backwards relative to current position |
-| `forward` | seconds (default 10) | seek forwards relative to current position |
-| `volume` | `0..100` | set player volume, unmute |
-| `mute` | `0`/`1` optional | toggle mute (arg `1` = mute, `0` = unmute, omitted = toggle) |
-| `show` | — | bring the Pear Lite window to the front |
-| `play_video` | seconds (default 0) | open the song in `videoId` and start at `arg` |
-
-#### `play_video`
-
-Moves a song from the phone to the PC:
-
-```json
-{"cmd":"play_video","videoId":"dQw4w9WgXcQ","arg":83.5,"play":true}
-```
-
-| Field | Required | Meaning |
-|---|---|---|
-| `videoId` | yes | 1 to 32 characters: ASCII letters, digits, `-` and `_`. Anything else is `bad_command` |
-| `arg` | no | start position in seconds, clamped to `0..86400`; default `0` |
-| `play` | no | `true` (default) plays the song, `false` leaves it paused at that position |
-
-The desktop loads `https://music.youtube.com/watch?v=<videoId>` in its window, then seeks and plays
-or pauses once the video is ready. `200` means the command was accepted, not that the song loaded.
-Poll `/api/state` and compare `videoId` to see when it has changed.
-
-To move a song the other way, the phone reads `videoId`, `position` and `playing` from
-`/api/state`, sends `pause` if it was playing, and opens the song itself.
-
-### `GET /api/ping` — token required
-
-`200 {"ok":true}`. Cheap liveness check used by the phone's reconnect logic.
-
-### Other errors
+The phone **must** check the PC's proof. Both sides then keep
+`key = HKDF-SHA256(no salt, secret Ke, info "PearLite device key", 32 bytes)`. Pairing again with the same name replaces
+the earlier pairing, so include the app's name.
 
 | Status | `error` | Meaning |
 |---|---|---|
-| 400 | `bad_request` | malformed HTTP request |
-| 404 | `not_found` | unknown path |
-| 405 | `method_not_allowed` | wrong HTTP method for the path |
-| 413 | `too_large` | body over 64 KiB |
+| 401 | `invalid_pin` | wrong PIN |
+| 403 | `pairing_closed` | no PIN is shown, or it ran out of tries or time |
+| 400 | `bad_request` | malformed request or point, or an unknown session |
 
-## 3. Behaviour requirements (both sides)
+## 4. Encrypted requests
 
-- Phone polls `/api/state` about once per second while its player screen is visible, and
-  immediately after every command and when it regains focus. It also polls `/api/ping` while
-  connecting.
-- Phone command latency target < 300 ms on a normal Wi-Fi LAN; the desktop executes commands
-  through the existing injected page API (`window.__pearLite.cmd`), except `show` (native window)
-  and `play_video` (page navigation).
-- Desktop keeps the API responsive while the window is hidden in the tray. The server runs on
-  its own threads and does not block the UI event loop; commands are marshalled to the UI
-  thread via the tao event loop proxy.
-- Network errors must be non-fatal: the phone shows "Can't reach <device>" with a retry and a
-  way back to the connect screen. Nothing crashes on malformed JSON or an unreachable PC.
-- The desktop must respond to at most a handful of concurrent requests (phone poll + command
-  overlap); a simple thread-per-connection accept loop is fine.
-- IPv4 only (Windows LAN). Bind `0.0.0.0`.
+`POST /api/secure` with `{"phone":"<phone ID>","n":1766327000000,"data":"<nonce, ciphertext, tag>"}`
 
-## 4. Desktop config keys (added to `%APPDATA%\PearLite\config.json`)
+- `n` must be higher than in every earlier request since Pear Lite started. Milliseconds since 1970 work well. Send one
+  request at a time.
+- `data` is a random 12-byte nonce followed by the AES-256-GCM ciphertext and 16-byte tag. The additional data is
+  `<phone ID>|<n>`.
+- The key is `HKDF-SHA256(salt boot as text, secret key, info "phone to pc", 32 bytes)`.
+
+The reply is `{"ok":true,"data":"…"}`, encrypted the same way with info `pc to phone`. Inside is
+`{"status":200,"body":{…}}`, where `status` works like an HTTP status.
+
+A request that can't be opened gets `401 {"ok":false,"error":"unauthorized","boot":"…"}`. If `boot` changed, Pear Lite was
+restarted: try once more with the new value. Otherwise the phone isn't paired. Anyone can send this answer, so don't
+delete the pairing because of it.
+
+### Reading: `{"get":"ping"}` and `{"get":"state"}`
+
+`ping` returns `{"ok":true}`. `state` returns:
+
+```json
+{"ok":true, "hasTrack":true,
+ "track":{"title":"Song","artist":"Artist","album":"Album","art":"https://lh3.googleusercontent.com/...",
+          "videoId":"dQw4w9WgXcQ","site":"music"},
+ "playing":true, "position":42.5, "duration":210.0, "volume":80, "muted":false,
+ "device":"MY-PC", "version":"0.2.0", "api":2}
+```
+
+- `hasTrack` is `false` when nothing is loaded; the track then has empty strings.
+- `position` is in seconds at the moment of the request. `duration` is `0` when unknown.
+- `volume` (`0..100`) and `muted` are the player's, not the Windows mixer's.
+- `videoId` is `""` when the page address has none. `site` is `music` (YouTube Music) or `youtube`.
+
+### Commands: `{"cmd":"…","arg":…}`
+
+`seek` and `volume` need `arg`; the others ignore it or have a default. The reply is `{"ok":true,"cmd":"…"}`, or status 400
+with `bad_command`.
+
+| `cmd` | `arg` | Effect |
+|---|---|---|
+| `play`, `pause`, `toggle` | — | play, pause, or switch between them |
+| `next`, `prev` | — | next or previous track |
+| `seek` | seconds | jump to a position |
+| `back`, `forward` | seconds (default 10) | seek relative to the current position |
+| `volume` | `0..100` | set the player volume and unmute |
+| `mute` | `1`, `0` or omitted | mute, unmute, or toggle |
+| `show` | — | bring the Pear Lite window to the front |
+| `play_video` | seconds (default 0) | open a song or video and start at `arg` |
+
+`play_video` also takes `videoId` (required: 1 to 32 letters, digits, `-` or `_`), `site` (default `music`) and `play`
+(default `true`; `false` leaves it paused). Success means the command was accepted, not that the page loaded: compare
+`videoId` in the state. To move a song the other way, read the state, send `pause`, and open the song on the phone.
+
+## 5. Other errors
+
+`400 bad_request` (malformed HTTP or JSON), `404 not_found`, `405 method_not_allowed`, `413 too_large`.
+
+## 6. Settings in `%APPDATA%\PearLite\config.json`
 
 | Key | Default | Meaning |
 |---|---|---|
-| `remote_enabled` | `true` | start the phone remote server at launch |
-| `remote_port` | `8765` | HTTP port; discovery answers advertise it |
-| `remote_pin` | generated 6 digits on first run | PIN shown by **Phone remote…** in the tray menu |
-| `remote_token` | generated 64 hex chars on first run | token handed out by `/api/pair` |
+| `remote_enabled` | `true` | start the server at launch; when `false`, no ports are opened |
+| `remote_port` | `8765` | HTTP port |
+| `remote_id` | generated | this PC's ID |
+| `remote_phones` | `[]` | paired phones **and their keys**. Don't share it |
 
-If `remote_enabled` is `false`, no HTTP/UDP sockets are opened. Missing keys fall back
-to the defaults. An invalid PIN or token is replaced with a new one at the next start.
+**Unpair all phones** in the tray menu empties the list.
+
+## 7. Checking an implementation
+
+- `.\build.ps1 -Test` includes the RFC 9382 test vector and attacks on the server.
+- `cargo test -- --ignored interop_server --nocapture` runs a server on port 18765 for a minute and prints PINs.
+- `node tools/qa/verify_remote.mjs --pin <PIN>` checks a running Pear Lite.

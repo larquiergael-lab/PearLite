@@ -47,7 +47,7 @@ import java.util.concurrent.ThreadFactory;
 /**
  * The whole app: one activity with a Connect screen (UDP discovery, manual
  * address, PIN pairing) and a Player screen that mirrors Pear Lite's mini
- * player. Networking follows docs/phone-remote.md v1.
+ * player. Networking follows docs/phone-remote.md v2.
  */
 public final class MainActivity extends Activity {
 
@@ -996,8 +996,13 @@ public final class MainActivity extends Activity {
                                     pinEdit.setText("");
                                     pinEdit.requestFocus();
                                     showKeyboard(pinEdit);
-                                } else if (result.status == 429) {
-                                    startPairCountdown(error, pinEdit, pair, result.retryAfterSeconds());
+                                } else if (result.status == 403) {
+                                    error.setText("not_the_pc".equals(result.errorCode())
+                                            ? "This isn't the PC that shows the PIN. Check the address."
+                                            : "old_version".equals(result.errorCode())
+                                            ? "Update Pear Lite on the PC first."
+                                            : "On the PC, open Phone remote\u2026 in the tray menu for a new PIN.");
+                                    error.setVisibility(View.VISIBLE);
                                 } else if (result.status == 400) {
                                     error.setText("The PIN must be exactly 6 digits.");
                                     error.setVisibility(View.VISIBLE);
@@ -1082,35 +1087,6 @@ public final class MainActivity extends Activity {
                 }
             }
         }, 150);
-    }
-
-    private void startPairCountdown(final TextView error, final EditText pinEdit,
-                                    final TextView pairButton, int seconds) {
-        final int[] remaining = new int[]{Math.max(1, seconds)};
-        pinEdit.setEnabled(false);
-        pairButton.setEnabled(false);
-        pairButton.setAlpha(0.5f);
-        final Runnable[] tick = new Runnable[1];
-        tick[0] = new Runnable() {
-            @Override
-            public void run() {
-                if (destroyed || pinDialog == null) {
-                    return;
-                }
-                if (remaining[0] <= 0) {
-                    pinEdit.setEnabled(true);
-                    pairButton.setEnabled(true);
-                    pairButton.setAlpha(1f);
-                    error.setVisibility(View.GONE);
-                    return;
-                }
-                error.setText("Too many attempts, wait " + remaining[0] + "s");
-                error.setVisibility(View.VISIBLE);
-                remaining[0]--;
-                main.postDelayed(tick[0], 1000);
-            }
-        };
-        tick[0].run();
     }
 
     private void dismissPinDialog() {

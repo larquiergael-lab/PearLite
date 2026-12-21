@@ -975,7 +975,7 @@ public final class LocalPlayerActivity extends Activity {
                     }
                     RemoteClient.Result paired = candidate.pair(pin, Prefs.phoneName(this));
                     if (!paired.ok() || paired.json == null) {
-                        handler.post(() -> pcStatusView.setText("Pairing failed: check PIN and PC firewall"));
+                        handler.post(() -> pcStatusView.setText("Pairing failed: open Phone remote… on the PC for a new PIN"));
                         return;
                     }
                     candidate.setToken(paired.json.optString("token", ""));

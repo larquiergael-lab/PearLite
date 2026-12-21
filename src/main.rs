@@ -27,11 +27,12 @@ mod loader;
 mod media;
 mod mini;
 mod remote;
+mod secure;
 mod win;
 
 use config::Config;
 use discord::Discord;
-use media::{Smtc, Track};
+use media::{Site, Smtc, Track};
 use mini::Mini;
 use serde::Deserialize;
 use souvlaki::{MediaControlEvent, SeekDirection};
@@ -63,6 +64,8 @@ enum UserEvent {
     Remote(RemoteCmd),
     /// A command from the phone, posted by the remote server's HTTP threads.
     PhoneCmd(remote::Command),
+    /// A phone was paired: remember it.
+    PhonePaired,
     Media(MediaControlEvent),
     Tray(TrayIconEvent),
     Menu(MenuEvent),
@@ -85,6 +88,8 @@ enum PageMsg {
         art: String,
         #[serde(default)]
         video_id: String,
+        #[serde(default)]
+        site: Site,
     },
     State {
         playing: bool,
@@ -131,8 +136,8 @@ fn main() {
 
 fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
     let mut cfg = Config::load();
-    // First run (or a repaired config): persist the phone remote PIN/token once.
-    if cfg.ensure_remote_credentials() {
+    // First run (or a repaired config): persist the phone remote's ID once.
+    if cfg.ensure_remote_id() {
         cfg.save();
     }
 
@@ -174,21 +179,25 @@ fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std:
     // user events. A busy port must not stop the app from starting.
     let phone = cfg.remote_enabled.then(|| {
         let phone_proxy = proxy.clone();
+        let paired_proxy = proxy.clone();
         Arc::new(remote::SharedState::new(
-            cfg.remote_pin.clone(),
-            cfg.remote_token.clone(),
+            secure::Vault::new(cfg.remote_id.clone(), cfg.remote_phones.clone()),
             cfg.remote_port,
             remote::device_name(),
             Box::new(move |cmd| {
                 log!("phone command: {cmd:?}");
                 let _ = phone_proxy.send_event(UserEvent::PhoneCmd(cmd));
             }),
+            Box::new(move |phone| {
+                log!("phone paired: {}", phone.name);
+                let _ = paired_proxy.send_event(UserEvent::PhonePaired);
+            }),
         ))
     });
     let phone_server = match &phone {
         Some(state) => match remote::Server::start(state.clone()) {
             Ok(server) => {
-                // Never log the PIN or token: people attach this file to bug reports.
+                // Never log the PIN or keys: people attach this file to bug reports.
                 log!(
                     "phone remote: http://{}:{}",
                     win::lan_ipv4().unwrap_or_else(|| "127.0.0.1".into()),
@@ -215,8 +224,8 @@ fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std:
         .with_url(start_url.unwrap_or_else(|| cfg.start_url()))
         .with_initialization_script_for_main_only(init_script(&cfg), true)
         .with_ipc_handler(move |req| {
-            // Only YouTube Music itself may report tracks (not, say, a Google sign-in page).
-            if win::is_ytm_url(&req.uri().to_string()) {
+            // Only the players themselves may report tracks (not, say, a Google sign-in page).
+            if win::is_player_url(&req.uri().to_string()) {
                 let _ = ipc_proxy.send_event(UserEvent::Page(req.into_body()));
             }
         })
@@ -393,8 +402,11 @@ struct TrayMenu {
     low_memory: CheckMenuItem,
     gpu: CheckMenuItem,
     autostart: CheckMenuItem,
+    music: MenuItem,
+    youtube: MenuItem,
     reload: MenuItem,
     phone_remote: MenuItem,
+    forget_phones: MenuItem,
     settings: MenuItem,
     quit: MenuItem,
 }
@@ -412,8 +424,11 @@ fn build_tray(cfg: &Config, proxy: &EventLoopProxy<UserEvent>) -> Result<(Option
         low_memory: CheckMenuItem::new("Trim memory when hidden", true, cfg.low_memory_when_hidden, None),
         gpu: CheckMenuItem::new("GPU acceleration (applies on restart)", true, cfg.hardware_acceleration, None),
         autostart: CheckMenuItem::new("Start with Windows", true, win::autostart_enabled(), None),
+        music: MenuItem::new("Go to YouTube Music", true, None),
+        youtube: MenuItem::new("Go to YouTube", true, None),
         reload: MenuItem::new("Reload page", true, None),
         phone_remote: MenuItem::new("Phone remote…", true, None),
+        forget_phones: MenuItem::new("Unpair all phones", true, None),
         settings: MenuItem::new("Open settings folder", true, None),
         quit: MenuItem::new("Quit", true, None),
     };
@@ -434,8 +449,11 @@ fn build_tray(cfg: &Config, proxy: &EventLoopProxy<UserEvent>) -> Result<(Option
         &m.gpu,
         &m.autostart,
         &sep(),
+        &m.music,
+        &m.youtube,
         &m.reload,
         &m.phone_remote,
+        &m.forget_phones,
         &m.settings,
         &m.quit,
     ])?;
@@ -507,8 +525,10 @@ enum MenuAction {
     LowMemory,
     Gpu,
     Autostart,
+    GoTo(Site),
     Reload,
     PhoneRemote,
+    ForgetPhones,
     Settings,
     Quit,
 }
@@ -523,11 +543,17 @@ impl App {
             UserEvent::Navigating(url) => {
                 // Dark canvas avoids a white flash in YouTube Music; Google's sign-in and
                 // consent pages assume the default white canvas behind their dark text.
-                let color = if win::is_ytm_url(&url) { (3, 3, 3, 255) } else { (255, 255, 255, 255) };
+                let color = if win::is_player_url(&url) { (3, 3, 3, 255) } else { (255, 255, 255, 255) };
                 let _ = self.webview.set_background_color(color);
             }
             UserEvent::Media(ev) => return self.on_media(ev),
             UserEvent::PhoneCmd(cmd) => self.on_phone_cmd(cmd),
+            UserEvent::PhonePaired => {
+                if let Some(state) = &self.phone {
+                    self.cfg.remote_phones = state.phones();
+                    self.cfg.save();
+                }
+            }
             UserEvent::Remote(cmd) => {
                 log!("remote command: {cmd:?}");
                 match cmd {
@@ -536,6 +562,7 @@ impl App {
                     RemoteCmd::Next => self.page_cmd("next", 0.0),
                     RemoteCmd::Previous => self.page_cmd("prev", 0.0),
                     RemoteCmd::Quit => return true,
+                    RemoteCmd::PhoneRemote => self.show_phone_remote(),
                 }
             }
             UserEvent::Tray(TrayIconEvent::Click {
@@ -697,9 +724,9 @@ impl App {
             return;
         };
         match msg {
-            PageMsg::Meta { title, artist, album, art, video_id } => {
+            PageMsg::Meta { title, artist, album, art, video_id, site } => {
                 let art = win::artwork_url(&art).unwrap_or_default();
-                let track = Track { title, artist, album, art, video_id };
+                let track = Track { title, artist, album, art, video_id, site };
                 if track == self.track {
                     return;
                 }
@@ -809,15 +836,12 @@ impl App {
                 self.page_cmd("mute", mute.map(|on| if on { 1.0 } else { 0.0 }).unwrap_or(-1.0))
             }
             remote::Command::Show => self.show(),
-            remote::Command::PlayVideo(video_id, at, play) => {
-                // The page reloads on navigation, so leave the resume point in sessionStorage;
-                // inject.js picks it up on the new page, seeks there and plays (or stays paused).
-                let id = serde_json::to_string(&video_id).unwrap_or_else(|_| "\"\"".into());
-                let _ = self.webview.evaluate_script(&format!(
-                    "try{{sessionStorage.setItem('pearLiteResume',JSON.stringify({{id:{id},t:{at},play:{play}}}))}}catch(e){{}}\
-                     location.href='https://music.youtube.com/watch?v='+encodeURIComponent({id})"
-                ));
-            },
+            remote::Command::PlayVideo(site, video_id, at, play) => {
+                // The resume point travels in the fragment, which works between the two sites and
+                // never reaches a server. inject.js reads it, seeks there and plays or pauses. The
+                // ID is only letters, digits, '-' and '_' (checked in remote.rs).
+                let _ = self.webview.load_url(&format!("{}watch?v={video_id}#pearlite={at},{}", site.home(), play as u8));
+            }
         }
     }
 
@@ -839,25 +863,36 @@ impl App {
             ),
         };
         let mut text = format!(
-            "Open the Pear Lite Remote app on your phone and connect to:\n\n    {url}\n\nPIN: {}{hint}",
-            self.cfg.remote_pin
+            "Open the Pear Lite Remote app on your phone and connect to:\n\n    {url}\n\nPIN: {}{hint}\n\nThe PIN works once, for 10 minutes. Open this window again for each new phone.",
+            self.phone.as_ref().map(|p| p.open_pairing()).unwrap_or_else(|| "-".into())
         );
-        if self.phone.is_none() {
+        if self._phone_server.is_none() {
             text.push_str(&format!(
                 "\n\nThe phone remote server could not start on port {port}. Another app may be using that port; change \"remote_port\" in config.json and restart Pear Lite."
             ));
         }
-        if self.phone.is_some() {
+        if self._phone_server.is_some() {
             text.push_str(
                 "\n\nIf the phone cannot connect, allow Pear Lite through Windows Firewall and make sure both devices are on the same network.",
             );
         }
-        win::info_box("Phone remote", &text);
+        // On its own thread: a message box here would hold up commands from the phone.
+        std::thread::spawn(move || win::info_box("Phone remote", &text));
+    }
+
+    /// Tray entry: every phone has to be paired again.
+    fn forget_phones(&mut self) {
+        if let Some(phone) = &self.phone {
+            phone.forget_phones();
+        }
+        self.cfg.remote_phones.clear();
+        self.cfg.save();
+        std::thread::spawn(|| win::info_box("Phone remote", "All phones were unpaired. Pair a phone again with \"Phone remote…\" in this menu."));
     }
 
     fn menu_action(&self, id: &MenuId) -> Option<MenuAction> {
         let m = &self.menu;
-        let items: [(&MenuId, MenuAction); 14] = [
+        let items: [(&MenuId, MenuAction); 17] = [
             (m.show_hide.id(), MenuAction::ShowHide),
             (m.play_pause.id(), MenuAction::PlayPause),
             (m.next.id(), MenuAction::Next),
@@ -868,8 +903,11 @@ impl App {
             (m.low_memory.id(), MenuAction::LowMemory),
             (m.gpu.id(), MenuAction::Gpu),
             (m.autostart.id(), MenuAction::Autostart),
+            (m.music.id(), MenuAction::GoTo(Site::Music)),
+            (m.youtube.id(), MenuAction::GoTo(Site::Youtube)),
             (m.reload.id(), MenuAction::Reload),
             (m.phone_remote.id(), MenuAction::PhoneRemote),
+            (m.forget_phones.id(), MenuAction::ForgetPhones),
             (m.settings.id(), MenuAction::Settings),
             (m.quit.id(), MenuAction::Quit),
         ];
@@ -910,10 +948,15 @@ impl App {
                 win::set_autostart(self.menu.autostart.is_checked());
                 self.menu.autostart.set_checked(win::autostart_enabled());
             }
+            MenuAction::GoTo(site) => {
+                let _ = self.webview.load_url(site.home());
+                self.show();
+            }
             MenuAction::Reload => {
                 let _ = self.webview.reload();
             }
             MenuAction::PhoneRemote => self.show_phone_remote(),
+            MenuAction::ForgetPhones => self.forget_phones(),
             MenuAction::Settings => {
                 self.cfg.save();
                 win::open_folder(&config::config_dir());

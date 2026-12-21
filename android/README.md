@@ -3,14 +3,15 @@
 The phone companion for [Pear Lite](../README.md): it discovers the PC on your
 Wi-Fi, pairs with the 6-digit PIN shown by Pear Lite, mirrors what is playing
 and controls playback and volume over the LAN. It can also play YouTube Music on
-the phone and move the current song between phone and PC. Speaks the v1 wire
+the phone and move the current song between phone and PC. Speaks the v2 wire
 protocol in [docs/phone-remote.md](../docs/phone-remote.md).
 
 - Package: `com.pearlite.remote` · label: **Pear Lite Remote** · minSdk 26 · targetSdk 35
 - Pure Android framework Java (no AndroidX, no Kotlin, no external libraries) so
   the build is fully offline and deterministic.
-- Plain HTTP is allowed for the LAN API (`usesCleartextTraffic="true"`); pairing
-  tokens live in the app-private SharedPreferences and backups are disabled.
+- Requests are encrypted by `SecureLink.java` and carried over plain HTTP
+  (`usesCleartextTraffic="true"`). Pairing keys live in the app-private
+  SharedPreferences and backups are disabled.
 
 ## Permissions
 
@@ -92,17 +93,17 @@ password: without them, nobody can publish an update that installs over an exist
   locked. **This phone / Computer** moves the current song to the other device
   at the same position; it keeps playing only if it was already playing.
 - **Connect**: auto UDP discovery, animated device list, manual `IP[:port]`,
-  PIN pairing dialog with wrong-PIN / rate-limit / unreachable states,
-  remembered address + per-PC token, auto-reconnect, forget PC.
+  PIN pairing dialog with wrong-PIN / used-up-PIN / unreachable states,
+  remembered address + per-PC key, auto-reconnect, forget PC.
 - **PC player** (echoes the mini player): large rounded artwork with placeholder,
   title / artist / album, thin accent seek bar with tabular time labels,
   previous / back 10 s / play-pause (white 44 dp circle) / forward 10 s / next,
   volume slider + mute, "Show on PC", connection chip, disconnect.
-- The PC player polls `/api/state` every second while visible, extrapolates the position
+- The PC player polls the state every second while visible, extrapolates the position
   locally between polls, refreshes immediately after every command, and stops
   on `onPause`. Hardware volume keys drive the remote volume while the player
   is shown. Network/JSON failures only produce a retry banner; a 401 clears the
-  token and re-opens the PIN prompt.
+  pairing and re-opens the PIN prompt.
 
 ## Testing
 

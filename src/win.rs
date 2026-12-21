@@ -32,6 +32,7 @@ pub enum RemoteCmd {
     Next = 3,
     Previous = 4,
     Quit = 5,
+    PhoneRemote = 6,
 }
 
 impl RemoteCmd {
@@ -41,6 +42,7 @@ impl RemoteCmd {
             "--next" => Self::Next,
             "--previous" | "--prev" => Self::Previous,
             "--quit" => Self::Quit,
+            "--phone-remote" => Self::PhoneRemote,
             _ => return None,
         })
     }
@@ -52,6 +54,7 @@ impl RemoteCmd {
             3 => Self::Next,
             4 => Self::Previous,
             5 => Self::Quit,
+            6 => Self::PhoneRemote,
             _ => return None,
         })
     }
@@ -219,6 +222,11 @@ pub fn is_ytm_url(url: &str) -> bool {
     host_of(url).is_some_and(|h| h == "music.youtube.com")
 }
 
+/// Pages that `inject.js` runs in: YouTube Music, and YouTube for videos sent by the phone.
+pub fn is_player_url(url: &str) -> bool {
+    is_ytm_url(url) || host_of(url).is_some_and(|h| h == "www.youtube.com")
+}
+
 /// Cover art comes from the page and is handed to Windows (media flyout), which fetches it
 /// itself, so only https images from Google's CDNs get through. Anything else (`file:`, UNC
 /// paths, other hosts) could make Windows connect somewhere it shouldn't.
@@ -350,6 +358,14 @@ mod tests {
         assert_eq!(host_of("https://Music.YouTube.com/watch?v=1").as_deref(), Some("music.youtube.com"));
         assert_eq!(host_of("https://u:p@example.com:8080/x").as_deref(), Some("example.com"));
         assert_eq!(host_of("file:///c:/x"), None);
+    }
+
+    #[test]
+    fn player_pages() {
+        assert!(is_player_url("https://music.youtube.com/watch?v=1"));
+        assert!(is_player_url("https://www.youtube.com/watch?v=1"));
+        assert!(!is_player_url("https://accounts.google.com/"));
+        assert!(!is_player_url("https://evil.com\\@www.youtube.com/"));
     }
 
     #[test]

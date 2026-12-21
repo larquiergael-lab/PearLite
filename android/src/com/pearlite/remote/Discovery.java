@@ -19,14 +19,14 @@ import java.util.List;
 
 /**
  * UDP discovery per docs/phone-remote.md section 1: broadcast
- * {@code PEARLITE_DISCOVER/1} to 255.255.255.255:8766 and to every interface's
+ * {@code PEARLITE_DISCOVER/2} to 255.255.255.255:8766 and to every interface's
  * broadcast address, listen for the JSON replies and report each PC once.
  */
 final class Discovery {
     private static final String TAG = "PearLiteDiscovery";
     static final int DISCOVERY_PORT = 8766;
     private static final int BROADCAST_INTERVAL_MS = 2500;
-    private static final byte[] PAYLOAD = "PEARLITE_DISCOVER/1".getBytes(Charset.forName("US-ASCII"));
+    private static final byte[] PAYLOAD = "PEARLITE_DISCOVER/2".getBytes(Charset.forName("US-ASCII"));
 
     interface Listener {
         void onDeviceFound(Device device);
@@ -227,7 +227,7 @@ final class Discovery {
             String app = json.optString("app", "");
             int api = json.optInt("api", 0);
             int port = json.optInt("port", 0);
-            if (!"Pear Lite".equals(app) || api < 1 || port <= 0 || port > 65535) {
+            if (!"Pear Lite".equals(app) || api != SecureLink.API || port <= 0 || port > 65535) {
                 return;
             }
             InetAddress source = packet.getAddress();

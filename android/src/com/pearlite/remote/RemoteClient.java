@@ -11,10 +11,11 @@ import java.net.URL;
 import java.nio.charset.Charset;
 
 /**
- * HTTP/1.1 JSON client for the Pear Lite phone remote API v1
+ * HTTP/1.1 JSON client for the Pear Lite phone remote API v2
  * (docs/phone-remote.md). Every method is blocking and must be called from a
  * background thread. Nothing here throws to the caller: transport and JSON
- * problems are reported through {@link Result}.
+ * problems are reported through {@link Result}. Everything except pairing is
+ * encrypted by {@link SecureLink}; the "token" is its credential.
  */
 final class RemoteClient {
     static final int TIMEOUT_MS = 4000;
@@ -24,6 +25,7 @@ final class RemoteClient {
     final String host;
     final int port;
     private volatile String token;
+    private volatile SecureLink link;
 
     RemoteClient(String host, int port) {
         this.host = host;
@@ -32,6 +34,7 @@ final class RemoteClient {
 
     void setToken(String token) {
         this.token = token;
+        link = SecureLink.from(token);
     }
 
     String token() {
@@ -69,53 +72,47 @@ final class RemoteClient {
         String errorCode() {
             return json == null ? null : json.optString("error", "");
         }
-
-        int retryAfterSeconds() {
-            if (json == null) {
-                return 30;
-            }
-            int value = json.optInt("retry_after", 30);
-            return value > 0 && value < 3600 ? value : 30;
-        }
     }
 
     /** GET /api/info (no auth): validates an address before pairing. */
     Result info() {
-        return request("GET", "/api/info", null, false);
+        return request("GET", "/api/info", null);
     }
 
-    /** POST /api/pair (no auth). Returns the persistent token on success. */
+    /** Pairs with the PIN the PC shows. On success the JSON has the {@code token} to store. */
     Result pair(String pin, String phoneName) {
-        JSONObject body = new JSONObject();
         try {
-            body.put("pin", pin);
-            body.put("name", phoneName);
-        } catch (JSONException ignored) {
-            // JSONObject.put of a String cannot fail.
+            String credential = SecureLink.pair(http(), pin, phoneName + " (Pear Lite Remote)");
+            JSONObject json = new JSONObject();
+            json.put("ok", true);
+            json.put("token", credential);
+            return new Result(200, json, null);
+        } catch (SecureLink.PairingFailed e) {
+            JSONObject json = new JSONObject();
+            try {
+                json.put("error", e.code);
+            } catch (JSONException ignored) {
+                // JSONObject.put of a String cannot fail.
+            }
+            return new Result("invalid_pin".equals(e.code) ? 401 : 403, json, null);
+        } catch (Exception e) {
+            return new Result(-1, null, describe(e));
         }
-        return request("POST", "/api/pair", body.toString(), false);
     }
 
-    /** GET /api/state (token): current playback snapshot. */
+    /** Current playback snapshot. */
     Result state() {
-        return request("GET", "/api/state", null, true);
+        return secure(put(new JSONObject(), "get", "state"));
     }
 
-    /** GET /api/ping (token): cheap liveness check. */
+    /** Cheap liveness check. */
     Result ping() {
-        return request("GET", "/api/ping", null, true);
+        return secure(put(new JSONObject(), "get", "ping"));
     }
 
-    /** POST /api/command (token). {@code arg} is ignored by commands that take none. */
+    /** {@code arg} is ignored by commands that take none. */
     Result command(String cmd, double arg) {
-        JSONObject body = new JSONObject();
-        try {
-            body.put("cmd", cmd);
-            body.put("arg", arg);
-        } catch (JSONException ignored) {
-            // JSONObject.put of String + Number cannot fail.
-        }
-        return request("POST", "/api/command", body.toString(), true);
+        return secure(put(put(new JSONObject(), "cmd", cmd), "arg", arg));
     }
 
     Result command(String cmd) {
@@ -124,17 +121,42 @@ final class RemoteClient {
 
     /** Open {@code videoId} on the PC at {@code atSeconds}; {@code play} = keep playing. */
     Result playVideo(String videoId, double atSeconds, boolean play) {
-        JSONObject body = new JSONObject();
-        try {
-            body.put("cmd", "play_video");
-            body.put("videoId", videoId);
-            body.put("arg", Double.isNaN(atSeconds) || Double.isInfinite(atSeconds) ? 0 : Math.max(0, atSeconds));
-            body.put("play", play);
-        } catch (JSONException ignored) { }
-        return request("POST", "/api/command", body.toString(), true);
+        double at = Double.isNaN(atSeconds) || Double.isInfinite(atSeconds) ? 0 : Math.max(0, atSeconds);
+        return secure(put(put(put(put(new JSONObject(), "cmd", "play_video"), "videoId", videoId), "arg", at), "play", play));
     }
 
-    private Result request(String method, String path, String body, boolean authenticated) {
+    private static JSONObject put(JSONObject json, String key, Object value) {
+        try {
+            return json.put(key, value);
+        } catch (JSONException e) {
+            throw new IllegalArgumentException(e);
+        }
+    }
+
+    private Result secure(JSONObject request) {
+        SecureLink current = link;
+        if (current == null) {
+            return new Result(401, null, null);
+        }
+        try {
+            SecureLink.Reply reply = current.send(http(), request);
+            return new Result(reply.status, reply.json, null);
+        } catch (Exception e) {
+            return new Result(-1, null, describe(e));
+        }
+    }
+
+    private SecureLink.Http http() {
+        return (method, path, body) -> {
+            Result result = request(method, path, body == null ? null : body.toString());
+            if (result.transportFailed()) {
+                throw new java.io.IOException(result.transportError);
+            }
+            return new SecureLink.Reply(result.status, result.json);
+        };
+    }
+
+    private Result request(String method, String path, String body) {
         HttpURLConnection connection = null;
         try {
             URL url = new URL("http", host, port, path);
@@ -145,12 +167,6 @@ final class RemoteClient {
             connection.setRequestProperty("Connection", "close");
             connection.setRequestProperty("Accept", "application/json");
             connection.setUseCaches(false);
-            if (authenticated) {
-                String currentToken = token;
-                if (currentToken != null) {
-                    connection.setRequestProperty("X-Pear-Token", currentToken);
-                }
-            }
             if (body != null) {
                 byte[] bytes = body.getBytes(UTF_8);
                 connection.setDoOutput(true);
