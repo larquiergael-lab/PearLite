@@ -91,7 +91,7 @@ process the app owns. "Private working set" matches Task Manager's *Memory* colu
 | Pear Lite, window visible, GPU on | ~420 MB | ~580 MB | ~10% |
 | Pear Lite, hidden in tray, GPU on | 50–95 MB | ~560 MB | 3–4% |
 | pear-desktop 3.11 (Electron), for reference | ~437 MB | ~1280 MB | — |
-| **Download / disk** | **~1.5 MB** exe | | vs ~100 MB installer for Electron |
+| **Download / disk** | **~1.5 MB** exe | | vs ~90 MB installer for Electron |
 
 Ranges are from 2–4 runs each. Notes:
 - Most of the memory is the YouTube Music web page itself, in any app that shows it. Pear Lite's own
@@ -126,7 +126,7 @@ Run with `--log` to write a diagnostic log to `%APPDATA%\PearLite\pear-lite.log`
 
 ## Build from source
 
-Requires [Rust](https://rustup.rs) 1.85 or later on Windows. Then, from this folder:
+Requires [Rust](https://rustup.rs) 1.90 or later on Windows. Then, from this folder:
 
 ```powershell
 .\build.ps1          # -> dist\PearLite.exe
