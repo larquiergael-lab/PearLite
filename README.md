@@ -65,7 +65,10 @@ Pear Lite Remote (Android 8.0 or later) does two things:
   continues with the screen locked.
 
 To move the current song between phone and PC at the same position, tap **Listen on this phone** (on the start
-screen or in the ⋮ menu), then use the **This phone / Computer** switch in the player.
+screen or in the ⋮ menu), then use the **This phone / Computer** switch in the player. If the YouTube Music app
+(or a ReVanced build of it) is installed and Pear Lite Remote has notification access, the song continues there.
+YouTube Music doesn't tell other apps which song it plays, so moving a song from that app back to the PC needs
+Pear Lite Remote's own player.
 
 To set it up:
 
