@@ -21,8 +21,9 @@ You need Windows 10 or 11 with the WebView2 runtime (Windows 11 includes it).
    If there's no release yet, [build it](#build-from-source) (it lands in `dist\PearLite.exe`). Put it anywhere, for example `%LOCALAPPDATA%\Programs\PearLite\`.
 2. Run it. Optionally pin it to the taskbar, or tick **Start with Windows** in the tray menu.
 
-There's no installer and no other files. Settings live in `%APPDATA%\PearLite`, and the browser
-profile (login, cookies, cache) lives in `%LOCALAPPDATA%\PearLite`. Delete those two folders to uninstall completely.
+There's no installer. Settings live in `%APPDATA%\PearLite`, and the browser
+profile (login, cookies, cache) lives in `%LOCALAPPDATA%\PearLite`. To uninstall, untick **Start with Windows** if you
+turned it on, quit the app, then delete the exe and those two folders.
 
 ## What it does
 
@@ -39,8 +40,8 @@ profile (login, cookies, cache) lives in `%LOCALAPPDATA%\PearLite`. Delete those
 | Discord Rich Presence | "Listening to …" with artwork and progress (off by default, tray toggle) |
 | Start with Windows | Starts minimized to the tray (tray toggle) |
 | Single instance | Launching it again brings the window back |
-| Command line | `--play-pause`, `--next`, `--previous`, `--quit` control the running instance (handy for hotkey tools or a Stream Deck). `--minimized` starts in the tray. A `https://music.youtube.com/...` argument opens that page |
-| External links | Open in your default browser. Only YouTube and Google sign-in pages load inside the app |
+| Command line | `--play-pause`, `--next`, `--previous`, `--quit` control the running instance (handy for hotkey tools or a Stream Deck). `--minimized` starts in the tray. A `https://music.youtube.com/...` argument opens that page if Pear Lite isn't already running |
+| External links | Open in your default browser. Only YouTube and Google pages (needed for sign-in) load inside the app |
 | "Are you still there?" | Answered automatically so music in the tray isn't paused |
 | Phone remote | Control playback and volume from an Android phone on the same Wi-Fi, and move songs between the two. See [Phone app](#phone-app-android) |
 | Custom CSS / JS | Drop `custom.css` and/or `custom.js` into `%APPDATA%\PearLite` (applied at startup) |
@@ -69,10 +70,10 @@ To set it up:
 3. Connect both devices to the same Wi-Fi, open the app, pick your PC and enter the PIN.
 
 If the phone can't find the PC, allow Pear Lite through Windows Firewall on private networks.
-`tools\allow-firewall.ps1`, run as administrator, adds the rules. You can also type the PC's address by hand.
+`tools\allow-firewall.ps1`, run as administrator, adds the rules for the default ports. You can also type the PC's address by hand.
 
-**Security:** the remote is on by default and listens on TCP 8765 and UDP 8766. Reading what's playing and sending
-commands both require pairing with the PIN, and five wrong PINs in a row lock pairing for 30 seconds. Traffic is plain
+**Security:** the remote is on by default and listens on TCP 8765 and UDP 8766. Any device on the network can see the
+PC's name and Pear Lite version. Reading what's playing and sending commands both require pairing with the PIN, and five wrong PINs in a row lock pairing for 30 seconds. Traffic is plain
 HTTP, so use it only on networks you trust. To turn it off, set `remote_enabled` to `false`.
 The protocol is described in [docs/phone-remote.md](docs/phone-remote.md).
 
@@ -80,7 +81,7 @@ The protocol is described in [docs/phone-remote.md](docs/phone-remote.md).
 
 These figures were measured before the phone remote was added.
 
-Measured on this machine (Windows 11, WebView2 155) while playing a music video, muted, summed over every
+Measured on one PC (Windows 11, WebView2 155) while playing a music video, muted, summed over every
 process the app owns. "Private working set" matches Task Manager's *Memory* column.
 
 | | Private working set | Committed memory | CPU (of one core) |
@@ -125,7 +126,7 @@ Run with `--log` to write a diagnostic log to `%APPDATA%\PearLite\pear-lite.log`
 
 ## Build from source
 
-Requires [Rust](https://rustup.rs) on Windows. Then, from this folder:
+Requires [Rust](https://rustup.rs) 1.85 or later on Windows. Then, from this folder:
 
 ```powershell
 .\build.ps1          # -> dist\PearLite.exe
@@ -159,9 +160,11 @@ src/win.rs       Win32 helpers: single instance, autostart, URL rules, network a
 src/remote.rs    phone remote: LAN server, pairing, discovery
 src/loader.rs    single-file WebView2 loader shim (GNU toolchain only)
 src/config.rs    settings
+src/lyrics.js    synced lyrics panel (unfinished, not loaded by the app)
 build.ps1        build + resource embedding
 android/         Pear Lite Remote, the Android app
 docs/            phone remote protocol
+reports/         QA plan for the phone remote
 tools/           build helpers, firewall script, QA scripts
 assets/          icons, manifest, WebView2Loader.dll
 ```
