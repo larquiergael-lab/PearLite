@@ -2,21 +2,35 @@
 
 The phone companion for [Pear Lite](../README.md): it discovers the PC on your
 Wi-Fi, pairs with the 6-digit PIN shown by Pear Lite, mirrors what is playing
-and controls playback and volume over the LAN. Speaks the frozen v1 wire
+and controls playback and volume over the LAN. It can also play YouTube Music on
+the phone and move the current song between phone and PC. Speaks the v1 wire
 protocol in [docs/phone-remote.md](../docs/phone-remote.md).
 
 - Package: `com.pearlite.remote` · label: **Pear Lite Remote** · minSdk 26 · targetSdk 35
 - Pure Android framework Java (no AndroidX, no Kotlin, no external libraries) so
   the build is fully offline and deterministic.
-- Permissions: `INTERNET` only, plus the normal `CHANGE_WIFI_MULTICAST_STATE`
-  (helps UDP discovery on some Wi-Fi chips). No runtime permissions.
 - Plain HTTP is allowed for the LAN API (`usesCleartextTraffic="true"`); pairing
   tokens live in the app-private SharedPreferences and backups are disabled.
+
+## Permissions
+
+| Permission | Why |
+|---|---|
+| `INTERNET` | Talk to the PC, load artwork, play YouTube Music on the phone |
+| `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE` | Find PCs on the Wi-Fi (UDP discovery) |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Keep music playing with the app in the background or the screen locked |
+| `WAKE_LOCK` | Keep the CPU and Wi-Fi awake while music plays on the phone |
+| `POST_NOTIFICATIONS` | Show the playback controls. Android 13 and later ask for it when you open the phone player |
+
+**Notification access** is optional, and you turn it on yourself in Android settings. It lets the app show and
+control a song playing in another app, such as YouTube Music. Android's notification access covers all
+notifications; the app uses it to read media sessions and checks only which app a notification came from,
+not its text. The code is in `PhoneMediaListenerService.java`.
 
 ## Build
 
 Requires the Android SDK (`platforms/android-35`, `build-tools/35.0.0`) and a
-JDK 17+. No Gradle. From this folder:
+JDK 17+. No Gradle. From the repository root:
 
 ```powershell
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\android\build.ps1
@@ -39,8 +53,10 @@ Output: `..\dist\PearLiteRemote.apk`. Pass `-Install` to `adb install -r` it
 when a phone is attached.
 
 Signing uses `keystore/pearlite.jks` (created on first build, alias `pearlite`,
-store/key password `pearlite`). It is a development key only; replace it for
-distribution.
+store/key password `pearlite`). The file is ignored by git. It is a development
+key only; replace it for distribution. Each machine creates its own key, and
+Android won't update an installed app with an APK signed by a different key:
+uninstall the old one first.
 
 ## Install on a phone
 
@@ -57,25 +73,32 @@ distribution.
 
 ## What it does
 
+- **Listen on this phone**: opens YouTube Music in the app, with ad blocking,
+  a notification and lock-screen controls. Playback continues with the screen
+  locked. **This phone / Computer** moves the current song to the other device
+  at the same position; it keeps playing only if it was already playing.
 - **Connect**: auto UDP discovery, animated device list, manual `IP[:port]`,
   PIN pairing dialog with wrong-PIN / rate-limit / unreachable states,
   remembered address + per-PC token, auto-reconnect, forget PC.
-- **Player** (echoes the mini player): large rounded artwork with placeholder,
+- **PC player** (echoes the mini player): large rounded artwork with placeholder,
   title / artist / album, thin accent seek bar with tabular time labels,
   previous / back 10 s / play-pause (white 44 dp circle) / forward 10 s / next,
   volume slider + mute, "Show on PC", connection chip, disconnect.
-- Polls `/api/state` every second while visible, extrapolates the position
+- The PC player polls `/api/state` every second while visible, extrapolates the position
   locally between polls, refreshes immediately after every command, and stops
   on `onPause`. Hardware volume keys drive the remote volume while the player
   is shown. Network/JSON failures only produce a retry banner; a 401 clears the
   token and re-opens the PIN prompt.
 
-## Not tested without a phone
+## Testing
 
-No device or emulator was available when this was built, so the APK is built,
-signed and statically verified but was not launched. In particular these rely
-on a real phone and a real Pear Lite instance: UDP discovery on the actual
-Wi-Fi, pairing against the desktop PIN, artwork loading from Google's CDN, and
-UI rendering on the emulator/phone. `adb install -r dist\PearLiteRemote.apk`
-then `adb shell am start -n com.pearlite.remote/.MainActivity` is the first
-smoke test to run on a device.
+`build.ps1` checks the APK file itself: package, SDK levels, signatures, alignment and contents.
+`tools\qa\verify_apk.ps1` repeats those checks independently. There are no automated tests of the
+app's behaviour, so check it by hand on a phone before a release:
+
+- The PC appears under "Nearby PCs", and pairing works with the PIN.
+- Play/pause, next, previous, seek, volume and mute work on the PC.
+- Playback on the phone continues with the screen locked, and the lock-screen controls work.
+- **This phone / Computer** moves the song both ways and keeps its position.
+- Unplugging headphones or losing Bluetooth pauses playback on the phone.
+- With notification access off, the app still plays music and controls the PC.
