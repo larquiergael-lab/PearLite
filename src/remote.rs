@@ -494,6 +494,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Vec<u8>, ParseError> {
 }
 
 fn serve_connection(mut stream: TcpStream, state: Arc<SharedState>) {
+    // On Windows an accepted socket inherits the listener's non-blocking mode, which would
+    // reject any request that hasn't fully arrived yet.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let response = match read_request(&mut stream) {
@@ -875,6 +878,35 @@ mod tests {
         // Unsupported HTTP version and relative request target.
         assert_eq!(handle_bytes(&state, b"GET /api/info HTTP/2.0\r\n\r\n").status, 400);
         assert_eq!(handle_bytes(&state, b"GET api/info HTTP/1.1\r\n\r\n").status, 400);
+    }
+
+    /// Wi-Fi can deliver a request in pieces: the server must wait for the rest.
+    #[test]
+    fn a_request_split_across_packets_is_accepted() {
+        let (state, commands) = state();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap(); // as in Server::start
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let server = thread::spawn(move || serve_connection(stream, Arc::new(state)));
+
+        let raw = request("POST", "/api/command", Some(TOKEN), r#"{"cmd":"next"}"#);
+        let (head, body) = raw.split_at(find_headers_end(&raw).unwrap() + 4);
+        for part in [head, body] {
+            thread::sleep(Duration::from_millis(100));
+            client.write_all(part).unwrap();
+        }
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        server.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(commands.lock().unwrap().pop(), Some(Command::Next));
     }
 
     #[test]
