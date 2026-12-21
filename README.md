@@ -1,16 +1,24 @@
 # Pear Lite
 
-A lean Windows port of [pear-desktop](https://github.com/pear-devs/pear-desktop) (the "YouTube Music" desktop app), rewritten in Rust.
+A small, native YouTube Music player for Windows, written in Rust, with an Android companion app that
+controls it over Wi-Fi and moves songs between phone and PC.
+It's a lean port of [pear-desktop](https://github.com/pear-devs/pear-desktop) (the "YouTube Music" desktop app).
 
 Instead of bundling its own Chromium and Node.js the way Electron does, Pear Lite is a single
-**~1.3 MB exe** that drives the **Microsoft Edge WebView2 runtime** already built into Windows 10/11.
+**~1.5 MB exe** that drives the **Microsoft Edge WebView2 runtime** already built into Windows 10/11.
 
 > Unofficial. Not affiliated with Google, YouTube or the pear-devs team.
 
+**Contents:** [Install](#install) · [Features](#what-it-does) · [Phone app](#phone-app-android) ·
+[Resource usage](#resource-usage) · [Settings](#settings) · [Build](#build-from-source) ·
+[Contributing](#contributing) · [Licenses](#credits-and-licenses)
+
 ## Install
 
-1. Get `PearLite.exe` from this repository's Releases page, or [build it](#build-from-source)
-   (it lands in `dist\PearLite.exe`). Put it anywhere, for example `%LOCALAPPDATA%\Programs\PearLite\`.
+You need Windows 10 or 11 with the WebView2 runtime (Windows 11 includes it).
+
+1. Get `PearLite.exe` from the [Releases page](https://github.com/larquiergael-lab/PearLite/releases).
+   If there's no release yet, [build it](#build-from-source) (it lands in `dist\PearLite.exe`). Put it anywhere, for example `%LOCALAPPDATA%\Programs\PearLite\`.
 2. Run it. Optionally pin it to the taskbar, or tick **Start with Windows** in the tray menu.
 
 There's no installer and no other files. Settings live in `%APPDATA%\PearLite`, and the browser
@@ -34,6 +42,7 @@ profile (login, cookies, cache) lives in `%LOCALAPPDATA%\PearLite`. Delete those
 | Command line | `--play-pause`, `--next`, `--previous`, `--quit` control the running instance (handy for hotkey tools or a Stream Deck). `--minimized` starts in the tray. A `https://music.youtube.com/...` argument opens that page |
 | External links | Open in your default browser. Only YouTube and Google sign-in pages load inside the app |
 | "Are you still there?" | Answered automatically so music in the tray isn't paused |
+| Phone remote | Control playback and volume from an Android phone on the same Wi-Fi, and move songs between the two. See [Phone app](#phone-app-android) |
 | Custom CSS / JS | Drop `custom.css` and/or `custom.js` into `%APPDATA%\PearLite` (applied at startup) |
 
 ### Not ported (yet)
@@ -43,7 +52,33 @@ visualizer, crossfade, Last.fm scrobbler, API server, SponsorBlock, picture-in-p
 playback speed, taskbar thumbnail buttons, song-change notifications, in-app menu bar and the theme picker
 (use `custom.css` instead).
 
+## Phone app (Android)
+
+Pear Lite Remote (Android 8.0 or later) does two things:
+
+- **Controls the PC:** shows what's playing, with play/pause, next, previous, seek and volume.
+- **Plays on the phone:** opens YouTube Music on the phone itself, with lock-screen controls. Playback
+  continues with the screen locked.
+
+A **This phone / Computer** switch moves the current song from one to the other at the same position.
+
+To set it up:
+
+1. Install `PearLiteRemote.apk` on the phone. To build it, see [android/README.md](android/README.md).
+2. On the PC, right-click the Pear Lite tray icon and choose **Phone remote…** to see the address and a 6-digit PIN.
+3. Connect both devices to the same Wi-Fi, open the app, pick your PC and enter the PIN.
+
+If the phone can't find the PC, allow Pear Lite through Windows Firewall on private networks.
+`tools\allow-firewall.ps1`, run as administrator, adds the rules. You can also type the PC's address by hand.
+
+**Security:** the remote is on by default and listens on TCP 8765 and UDP 8766. Reading what's playing and sending
+commands both require pairing with the PIN, and five wrong PINs in a row lock pairing for 30 seconds. Traffic is plain
+HTTP, so use it only on networks you trust. To turn it off, set `remote_enabled` to `false`.
+The protocol is described in [docs/phone-remote.md](docs/phone-remote.md).
+
 ## Resource usage
+
+These figures were measured before the phone remote was added.
 
 Measured on this machine (Windows 11, WebView2 155) while playing a music video, muted, summed over every
 process the app owns. "Private working set" matches Task Manager's *Memory* column.
@@ -55,7 +90,7 @@ process the app owns. "Private working set" matches Task Manager's *Memory* colu
 | Pear Lite, window visible, GPU on | ~420 MB | ~580 MB | ~10% |
 | Pear Lite, hidden in tray, GPU on | 50–95 MB | ~560 MB | 3–4% |
 | pear-desktop 3.11 (Electron), for reference | ~437 MB | ~1280 MB | — |
-| **Download / disk** | **1.3 MB** exe | | vs ~100 MB installer for Electron |
+| **Download / disk** | **~1.5 MB** exe | | vs ~100 MB installer for Electron |
 
 Ranges are from 2–4 runs each. Notes:
 - Most of the memory is the YouTube Music web page itself, in any app that shows it. Pear Lite's own
@@ -81,6 +116,10 @@ Most settings are in the tray menu. The full list is in `%APPDATA%\PearLite\conf
 | `hardware_acceleration` | `false` | GPU rendering and video decoding (applies on restart) |
 | `extra_browser_args` | `""` | Extra Chromium switches, appended as-is |
 | `devtools` | `false` | Allow F12 developer tools |
+| `remote_enabled` | `true` | Phone remote server (applies on restart) |
+| `remote_port` | `8765` | Port the phone connects to (applies on restart) |
+| `remote_pin` | generated | 6-digit pairing PIN |
+| `remote_token` | generated | Secret given to paired phones. Don't share it |
 
 Run with `--log` to write a diagnostic log to `%APPDATA%\PearLite\pear-lite.log`.
 
@@ -117,12 +156,24 @@ src/mini.rs      tray mini player window (UI in src/mini.html)
 src/media.rs     Windows media controls (SMTC)
 src/discord.rs   Discord Rich Presence (background thread)
 src/win.rs       Win32 helpers: single instance, autostart, URL rules, network ad filter
+src/remote.rs    phone remote: LAN server, pairing, discovery
 src/loader.rs    single-file WebView2 loader shim (GNU toolchain only)
 src/config.rs    settings
 build.ps1        build + resource embedding
-tools/           build helpers (icon generator, lld shim)
+android/         Pear Lite Remote, the Android app
+docs/            phone remote protocol
+tools/           build helpers, firewall script, QA scripts
 assets/          icons, manifest, WebView2Loader.dll
 ```
+
+## Contributing
+
+Bug reports and pull requests are welcome.
+
+- **Bugs:** [open an issue](https://github.com/larquiergael-lab/PearLite/issues) with your Windows version, the steps
+  to reproduce it, and the log from running with `--log`. The log contains your pairing PIN, so remove it first.
+- **Code:** run `.\build.ps1 -Test` before opening a pull request, and keep each one to a single change.
+- **Ideas for a first contribution:** anything under [Not ported (yet)](#not-ported-yet).
 
 ## Credits and licenses
 
