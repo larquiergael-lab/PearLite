@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in Pear Lite or the Android app doesn't work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. Don't post your pairing PIN, `config.json` or anything from your Google account.
+  - type: dropdown
+    id: part
+    attributes:
+      label: Where is the problem?
+      options:
+        - Windows app
+        - Android app
+        - Connection between the phone and the PC
+        - Building from source
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Include what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open …
+        2. Click …
+        3. See …
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pear Lite version
+      description: Right-click PearLite.exe → Properties → Details, or the commit if you built it yourself.
+      placeholder: 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R and run `winver`.
+      placeholder: Windows 11 25H2
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone and Android version
+      description: Only for problems with the Android app or the phone connection.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Quit Pear Lite, start it with `--log`, reproduce the problem, then paste `%APPDATA%\PearLite\pear-lite.log`.
+        The log lists local IP addresses, songs you played and links you opened, so read it first and remove anything private.
+      render: text
