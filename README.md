@@ -5,7 +5,7 @@ controls it over Wi-Fi and moves songs between phone and PC.
 It's a lean port of [pear-desktop](https://github.com/pear-devs/pear-desktop) (the "YouTube Music" desktop app).
 
 Instead of bundling its own Chromium and Node.js the way Electron does, Pear Lite is a single
-**~1.5 MB exe** that drives the **Microsoft Edge WebView2 runtime** already built into Windows 10/11.
+**~1.3 MB exe** that drives the **Microsoft Edge WebView2 runtime** already built into Windows 10/11.
 
 > Unofficial. Not affiliated with Google, YouTube or the pear-devs team.
 
@@ -91,7 +91,7 @@ process the app owns. "Private working set" matches Task Manager's *Memory* colu
 | Pear Lite, window visible, GPU on | ~420 MB | ~580 MB | ~10% |
 | Pear Lite, hidden in tray, GPU on | 50–95 MB | ~560 MB | 3–4% |
 | pear-desktop 3.11 (Electron), for reference | ~437 MB | ~1280 MB | — |
-| **Download / disk** | **~1.5 MB** exe | | vs ~90 MB installer for Electron |
+| **Download / disk** | **~1.3 MB** exe | | vs ~90 MB installer for Electron |
 
 Ranges are from 2–4 runs each. Notes:
 - Most of the memory is the YouTube Music web page itself, in any app that shows it. Pear Lite's own
