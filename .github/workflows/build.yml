@@ -1,0 +1,66 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+# Windows PowerShell 5.1: the version the build scripts are written for.
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  windows-test:
+    name: Windows unit tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Run tests
+        run: .\build.ps1 -Test
+
+  windows-build:
+    name: Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Update Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build
+        run: .\build.ps1
+      - name: SHA-256
+        run: Get-FileHash dist\PearLite.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PearLite-windows
+          path: dist/PearLite.exe
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      # Signed with a throwaway key made for this run, so the APK is checked but not uploaded:
+      # it could not update an installed copy.
+      - name: Build
+        run: .\android\build.ps1
+      - name: Verify the APK
+        run: .\tools\qa\verify_apk.ps1 -Apk dist\PearLiteRemote.apk
