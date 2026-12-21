@@ -56,7 +56,15 @@ if (-not $env:RUSTUP_TOOLCHAIN) {
     }
 }
 
+# Panic messages embed source paths: strip this machine's folders (and user name) from them.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+$rustFlags = @("--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=pear-lite")
+
 $hostTriple = Get-RustHost
+if ($hostTriple -like '*-windows-msvc') {
+    # Link the C runtime in, so the exe runs without the Visual C++ Redistributable.
+    $rustFlags += '-Ctarget-feature=+crt-static'
+}
 if ($hostTriple -like '*-windows-gnu') {
     # rustup's MinGW toolchain has two gaps for the `windows` crates:
     #  - its dlltool needs an assembler it doesn't ship  -> use LLVM's dlltool (llvm-ar in disguise)
@@ -76,8 +84,9 @@ if ($hostTriple -like '*-windows-gnu') {
         Invoke-Native rustc -O --edition 2024 "$root\tools\ld-shim.rs" -o $shim
     }
     $env:PEAR_LITE_RUST_LLD = "$bin\rust-lld.exe"
-    $env:CARGO_ENCODED_RUSTFLAGS = @("-Cdlltool=$dlltool", "-Clink-arg=-B$tools\lld\") -join [char]0x1f
+    $rustFlags += "-Cdlltool=$dlltool", "-Clink-arg=-B$tools\lld\"
 }
+$env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]0x1f
 
 if ($Test) {
     Invoke-Native cargo test --manifest-path "$root\Cargo.toml"
