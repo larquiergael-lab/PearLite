@@ -17,8 +17,10 @@ Instead of bundling its own Chromium and Node.js the way Electron does, Pear Lit
 
 You need Windows 10 or 11 with the WebView2 runtime (Windows 11 includes it).
 
-1. Get `PearLite.exe` from the [Releases page](https://github.com/larquiergael-lab/PearLite/releases).
-   If there's no release yet, [build it](#build-from-source) (it lands in `dist\PearLite.exe`). Put it anywhere, for example `%LOCALAPPDATA%\Programs\PearLite\`.
+1. Download `PearLite.exe` from the [latest release](https://github.com/larquiergael-lab/PearLite/releases/latest).
+   The release notes show its SHA-256 checksum, so you can check the download with
+   `Get-FileHash .\PearLite.exe -Algorithm SHA256`. Put it anywhere, for example `%LOCALAPPDATA%\Programs\PearLite\`.
+   To build it yourself instead, see [Build from source](#build-from-source).
 2. Run it. Optionally pin it to the taskbar, or tick **Start with Windows** in the tray menu.
 
 There's no installer. Settings live in `%APPDATA%\PearLite`, and the browser
@@ -62,11 +64,14 @@ Pear Lite Remote (Android 8.0 or later) does two things:
 - **Plays on the phone:** opens YouTube Music on the phone itself, with lock-screen controls. Playback
   continues with the screen locked.
 
-A **This phone / Computer** switch moves the current song from one to the other at the same position.
+To move the current song between phone and PC at the same position, tap **Listen on this phone** (on the start
+screen or in the ⋮ menu), then use the **This phone / Computer** switch in the player.
 
 To set it up:
 
-1. Install `PearLiteRemote.apk` on the phone. To build it, see [android/README.md](android/README.md).
+1. Download `PearLiteRemote.apk` from the [latest release](https://github.com/larquiergael-lab/PearLite/releases/latest)
+   and install it on the phone. If you built the app yourself before, uninstall that copy first: the release is
+   signed with a different key. To build it, see [android/README.md](android/README.md).
 2. On the PC, right-click the Pear Lite tray icon and choose **Phone remote…** to see the address and a new 6-digit PIN. It works once.
 3. Connect both devices to the same Wi-Fi, open the app, pick your PC and enter the PIN.
 
