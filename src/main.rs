@@ -188,11 +188,11 @@ fn run(start_hidden: bool, start_url: Option<String>) -> Result<(), Box<dyn std:
     let phone_server = match &phone {
         Some(state) => match remote::Server::start(state.clone()) {
             Ok(server) => {
+                // Never log the PIN or token: people attach this file to bug reports.
                 log!(
-                    "phone remote: http://{}:{} (PIN {})",
+                    "phone remote: http://{}:{}",
                     win::lan_ipv4().unwrap_or_else(|| "127.0.0.1".into()),
-                    cfg.remote_port,
-                    cfg.remote_pin
+                    cfg.remote_port
                 );
                 Some(server)
             }

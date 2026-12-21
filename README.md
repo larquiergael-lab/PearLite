@@ -174,7 +174,8 @@ assets/          icons, manifest, WebView2Loader.dll
 Bug reports and pull requests are welcome.
 
 - **Bugs:** [open an issue](https://github.com/larquiergael-lab/PearLite/issues) with your Windows version, the steps
-  to reproduce it, and the log from running with `--log`. The log contains your pairing PIN, so remove it first.
+  to reproduce it, and the log from running with `--log`. The log doesn't contain your pairing PIN or token,
+  but it does list local IP addresses, the songs you played and links you opened, so read it before posting.
 - **Code:** run `.\build.ps1 -Test` before opening a pull request, and keep each one to a single change.
 - **Ideas for a first contribution:** anything under [Not ported (yet)](#not-ported-yet).
 
