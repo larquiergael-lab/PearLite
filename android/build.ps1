@@ -192,7 +192,11 @@ Pass "javac ($($javaSources.Count) source files)"
 $classFiles = @(Get-ChildItem (Join-Path $build 'classes') -Recurse -Filter *.class | ForEach-Object FullName)
 if (-not $classFiles -or $classFiles.Count -eq 0) { Fail 'No .class files produced by javac' }
 Write-Host "==> d8 ($($classFiles.Count) class files)" -ForegroundColor Cyan
-& $d8 '--release' '--min-api' '26' '--lib' $androidJar '--output' (Join-Path $build 'dex') @classFiles
+# d8.bat goes through cmd.exe, which limits a command line to 8191 characters. Passing every
+# class file directly breaks that when the repository is in a long path, so use an argument file.
+$classList = Join-Path $build 'd8-classes.txt'
+[System.IO.File]::WriteAllLines($classList, [string[]]$classFiles)
+& $d8 '--release' '--min-api' '26' '--lib' $androidJar '--output' (Join-Path $build 'dex') "@$classList"
 if ($LASTEXITCODE -ne 0) { Fail 'd8' }
 if (-not (Test-Path (Join-Path $build 'dex\classes.dex'))) { Fail 'd8 did not produce build\dex\classes.dex' }
 Pass "d8 -> build\dex\classes.dex ($([math]::Round((Get-Item (Join-Path $build 'dex\classes.dex')).Length / 1KB, 1)) KB)"
