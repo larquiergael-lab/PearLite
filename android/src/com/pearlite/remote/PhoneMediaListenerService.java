@@ -23,13 +23,13 @@ public final class PhoneMediaListenerService extends NotificationListenerService
 
     /** A song opened in the YouTube Music app, to be moved to the PC's position once it plays. */
     private static final class Resume {
-        final String id, titleBefore;
+        final String id, title;
         final long atMs, deadline;
         final boolean play;
 
-        Resume(String id, String titleBefore, double at, boolean play) {
+        Resume(String id, String title, double at, boolean play) {
             this.id = id;
-            this.titleBefore = titleBefore == null ? "" : titleBefore;
+            this.title = title == null ? "" : title.trim();
             this.atMs = (long) (Math.max(0, at) * 1000);
             this.play = play;
             this.deadline = android.os.SystemClock.elapsedRealtime() + RESUME_TIMEOUT_MS;
@@ -88,18 +88,19 @@ public final class PhoneMediaListenerService extends NotificationListenerService
     }
 
     /**
-     * Opens {@code videoId} in the YouTube Music app and moves it to {@code at} seconds once it plays,
+     * Opens {@code videoId} ({@code title}) in the YouTube Music app and moves it to {@code at} seconds once it plays,
      * the way the Pear Connect device button does inside that app. Needs notification access, which is
      * how the position is set. Returns false when there's no such app or no access.
      */
-    static boolean openInYouTubeMusic(android.content.Context context, String videoId, double at, boolean play) {
+    static boolean openInYouTubeMusic(android.content.Context context, String videoId, String title, double at, boolean play) {
         if (videoId == null || videoId.isEmpty() || !hasAccess(context)) return false;
         for (String app : YOUTUBE_MUSIC) {
             if (context.getPackageManager().getLaunchIntentForPackage(app) == null) continue;
-            PhoneMediaListenerService service = instance;
-            MediaController current = service == null ? null : service.selected;
-            MediaMetadata md = current == null ? null : current.getMetadata();
-            resume = new Resume(videoId, md == null ? "" : md.getString(MediaMetadata.METADATA_KEY_TITLE), at, play);
+            if (instance == null) {
+                // Access is on but Android hasn't connected the listener yet, for example after a force stop.
+                requestRebind(new ComponentName(context, PhoneMediaListenerService.class));
+            }
+            resume = new Resume(videoId, title, at, play);
             try {
                 context.startActivity(new Intent(Intent.ACTION_VIEW,
                         android.net.Uri.parse("https://music.youtube.com/watch?v=" + android.net.Uri.encode(videoId)))
@@ -122,15 +123,21 @@ public final class PhoneMediaListenerService extends NotificationListenerService
         }
         boolean musicApp = false;
         for (String app : YOUTUBE_MUSIC) musicApp |= app.equals(controller.getPackageName());
-        // The session doesn't always carry the video ID: then the first new song that plays is it.
+        // YouTube Music's session has no video ID, so match the title the PC showed.
         boolean same = videoId != null && !videoId.isEmpty()
                 ? pending.id.equals(videoId)
-                : title != null && !title.isEmpty() && !title.equals(pending.titleBefore);
+                : title != null && !pending.title.isEmpty() && sameTitle(title, pending.title);
         if (!musicApp || !playing || !same) return;
         resume = null;
         MediaController.TransportControls controls = controller.getTransportControls();
         if (Math.abs(positionMs - pending.atMs) > 1500) controls.seekTo(pending.atMs);
         if (!pending.play) controls.pause();
+    }
+
+    /** The app sometimes adds a translated title to the PC's one, so a title that contains the other counts. */
+    private static boolean sameTitle(String shown, String expected) {
+        String a = shown.trim().toLowerCase(java.util.Locale.ROOT), b = expected.trim().toLowerCase(java.util.Locale.ROOT);
+        return a.equals(b) || a.contains(b) || b.contains(a) && !a.isEmpty();
     }
 
     static boolean hasActiveSession() {

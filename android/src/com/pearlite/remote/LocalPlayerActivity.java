@@ -70,6 +70,7 @@ public final class LocalPlayerActivity extends Activity {
     private boolean serviceStarted;
     private String pageAlbum = "";
     private String pcVideoId = "";
+    private String pcTitle = "";
     private double pcPosition;
     private String pcDevice = "";
     private int pcVolume;
@@ -115,6 +116,7 @@ public final class LocalPlayerActivity extends Activity {
                         RemoteClient.Playback state = RemoteClient.Playback.from(result.json);
                         pcCurrentlyPlaying = state.playing;
                         pcVideoId = state.videoId;
+                        pcTitle = state.title;
                         pcPosition = state.position;
                         if (!state.device.isEmpty()) pcDevice = state.device;
                         if (computerMode) {
@@ -891,10 +893,11 @@ public final class LocalPlayerActivity extends Activity {
     private void transferToPhone() {
         final RemoteClient client = pcClient;
         final String videoId = pcVideoId;
+        final String title = pcTitle;
         final double at = pcPosition;
         final boolean wasPlaying = pcCurrentlyPlaying;
         if (client != null && wasPlaying) sendPcCommand("pause", 0);
-        if (!videoId.isEmpty()) openOnPhone(videoId, at, wasPlaying);
+        if (!videoId.isEmpty()) openOnPhone(videoId, title, at, wasPlaying);
         else if (wasPlaying) runCommand("play", 0);
         artwork = null;
         lastArtworkUrl = "";
@@ -908,9 +911,9 @@ public final class LocalPlayerActivity extends Activity {
      * Plays the song on the phone at {@code at} seconds: in the YouTube Music app when one is installed
      * and notification access is on, otherwise in this app's own YouTube Music page.
      */
-    private void openOnPhone(String videoId, double at, boolean play) {
+    private void openOnPhone(String videoId, String title, double at, boolean play) {
         WebView current = sharedWebView;
-        if (PhoneMediaListenerService.openInYouTubeMusic(this, videoId, at, play)) {
+        if (PhoneMediaListenerService.openInYouTubeMusic(this, videoId, title, at, play)) {
             // Only one player at a time.
             if (current != null && webHasSong) current.evaluateJavascript("document.querySelector('video')?.pause()", null);
             return;
