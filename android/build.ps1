@@ -339,7 +339,7 @@ Write-Host ''
 Write-Host "APK:     $apk"
 Write-Host "Size:    $bytes bytes ($([math]::Round($bytes / 1KB, 1)) KB)"
 Write-Host "SHA256:  $hash"
-Write-Host "Package: com.pearlite.remote   versionName 1.0.0   minSdk 26   targetSdk 35"
+Write-Host "Package: com.pearlite.remote   versionName 0.2.0   minSdk 26   targetSdk 35"
 Write-Host ''
 Pass 'BUILD OK'
 
