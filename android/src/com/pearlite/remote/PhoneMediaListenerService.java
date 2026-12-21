@@ -17,6 +17,26 @@ import java.util.List;
 
 /** Reads the phone's active music session, including the YouTube Music app. */
 public final class PhoneMediaListenerService extends NotificationListenerService {
+    /** YouTube Music apps, preferred in this order: a ReVanced build, then Google's. */
+    static final String[] YOUTUBE_MUSIC = {"app.revanced.android.apps.youtube.music", "com.google.android.apps.youtube.music"};
+    private static final long RESUME_TIMEOUT_MS = 20_000;
+
+    /** A song opened in the YouTube Music app, to be moved to the PC's position once it plays. */
+    private static final class Resume {
+        final String id, titleBefore;
+        final long atMs, deadline;
+        final boolean play;
+
+        Resume(String id, String titleBefore, double at, boolean play) {
+            this.id = id;
+            this.titleBefore = titleBefore == null ? "" : titleBefore;
+            this.atMs = (long) (Math.max(0, at) * 1000);
+            this.play = play;
+            this.deadline = android.os.SystemClock.elapsedRealtime() + RESUME_TIMEOUT_MS;
+        }
+    }
+
+    private static volatile Resume resume;
     private static PhoneMediaListenerService instance;
     private MediaController selected;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -67,6 +87,52 @@ public final class PhoneMediaListenerService extends NotificationListenerService
                 PhoneMediaListenerService.class.getName());
     }
 
+    /**
+     * Opens {@code videoId} in the YouTube Music app and moves it to {@code at} seconds once it plays,
+     * the way the Pear Connect device button does inside that app. Needs notification access, which is
+     * how the position is set. Returns false when there's no such app or no access.
+     */
+    static boolean openInYouTubeMusic(android.content.Context context, String videoId, double at, boolean play) {
+        if (videoId == null || videoId.isEmpty() || !hasAccess(context)) return false;
+        for (String app : YOUTUBE_MUSIC) {
+            if (context.getPackageManager().getLaunchIntentForPackage(app) == null) continue;
+            PhoneMediaListenerService service = instance;
+            MediaController current = service == null ? null : service.selected;
+            MediaMetadata md = current == null ? null : current.getMetadata();
+            resume = new Resume(videoId, md == null ? "" : md.getString(MediaMetadata.METADATA_KEY_TITLE), at, play);
+            try {
+                context.startActivity(new Intent(Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://music.youtube.com/watch?v=" + android.net.Uri.encode(videoId)))
+                        .setPackage(app).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return true;
+            } catch (android.content.ActivityNotFoundException e) {
+                resume = null;
+            }
+        }
+        return false;
+    }
+
+    /** Seeks the YouTube Music app to the PC's position once the song it was given plays. */
+    private void resumeIfOpened(MediaController controller, String title, String videoId, long positionMs, boolean playing) {
+        Resume pending = resume;
+        if (pending == null) return;
+        if (android.os.SystemClock.elapsedRealtime() > pending.deadline) {
+            resume = null;
+            return;
+        }
+        boolean musicApp = false;
+        for (String app : YOUTUBE_MUSIC) musicApp |= app.equals(controller.getPackageName());
+        // The session doesn't always carry the video ID: then the first new song that plays is it.
+        boolean same = videoId != null && !videoId.isEmpty()
+                ? pending.id.equals(videoId)
+                : title != null && !title.isEmpty() && !title.equals(pending.titleBefore);
+        if (!musicApp || !playing || !same) return;
+        resume = null;
+        MediaController.TransportControls controls = controller.getTransportControls();
+        if (Math.abs(positionMs - pending.atMs) > 1500) controls.seekTo(pending.atMs);
+        if (!pending.play) controls.pause();
+    }
+
     static boolean hasActiveSession() {
         PhoneMediaListenerService service = instance;
         return service != null && service.selected != null;
@@ -103,14 +169,18 @@ public final class PhoneMediaListenerService extends NotificationListenerService
     private void selectSession(List<MediaController> controllers) {
         MediaController candidate = null;
         if (controllers != null) {
-            // Prefer YouTube Music. Otherwise mirror the most recent non-Pear media session.
+            // Prefer YouTube Music (a ReVanced build, then Google's). Otherwise mirror the most recent
+            // non-Pear media session.
+            int best = YOUTUBE_MUSIC.length;
             for (MediaController controller : controllers) {
                 String pkg = controller.getPackageName();
                 if (pkg == null || pkg.equals(getPackageName())) continue;
                 if (candidate == null) candidate = controller;
-                if (pkg.equals("com.google.android.apps.youtube.music")) {
-                    candidate = controller;
-                    break;
+                for (int i = 0; i < best; i++) {
+                    if (pkg.equals(YOUTUBE_MUSIC[i])) {
+                        candidate = controller;
+                        best = i;
+                    }
                 }
             }
         }
@@ -156,6 +226,7 @@ public final class PhoneMediaListenerService extends NotificationListenerService
         String album = md.getString(MediaMetadata.METADATA_KEY_ALBUM);
         long pos = state == null ? 0 : Math.max(0, state.getPosition());
         boolean playing = state != null && state.getState() == PlaybackState.STATE_PLAYING;
+        resumeIfOpened(controller, title, videoId, pos, playing);
         Bitmap art = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
         if (art == null) art = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
         LocalPlayerActivity.onPhoneMedia(title, artist, album, pos / 1000.0,

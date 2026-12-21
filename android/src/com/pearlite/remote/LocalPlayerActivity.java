@@ -904,9 +904,17 @@ public final class LocalPlayerActivity extends Activity {
         fullPlayerOverlay.setVisibility(View.GONE);
     }
 
-    /** Load a song in the phone's YouTube Music page and resume it at {@code at} seconds. */
+    /**
+     * Plays the song on the phone at {@code at} seconds: in the YouTube Music app when one is installed
+     * and notification access is on, otherwise in this app's own YouTube Music page.
+     */
     private void openOnPhone(String videoId, double at, boolean play) {
         WebView current = sharedWebView;
+        if (PhoneMediaListenerService.openInYouTubeMusic(this, videoId, at, play)) {
+            // Only one player at a time.
+            if (current != null && webHasSong) current.evaluateJavascript("document.querySelector('video')?.pause()", null);
+            return;
+        }
         if (current == null) return;
         String id = safeJsonString(videoId);
         String script = "(()=>{try{sessionStorage.setItem('pearLiteResume',JSON.stringify({id:'" + id
